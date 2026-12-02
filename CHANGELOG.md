@@ -2,6 +2,10 @@
 
 ## 0.6.5 (unreleased)
 
+**Changed**
+- Update the bundled FreeRDP and WinPR WebAssembly build to 3.34.1.
+- Update the WebSocket transport library `ws` to 8.23.0, Angular to 22.3.0 and Playwright to 1.65.1.
+
 ## 0.6.4
 
 **Added**
