@@ -179,6 +179,7 @@ test('a component that can\'t pause its clipboard can\'t keep it out of view onl
 /** This computer's clipboard as the component sees it: what is on it, how often it was read, and what was written. */
 const browser = {
     local: 'copied here',
+    focused: true,
     reads: 0,
     permission: Object.assign(new EventTarget(), { state: 'granted' }),
     writeDenied: false,
@@ -187,6 +188,7 @@ const browser = {
     gate: null as Promise<void> | null,
     reset () {
         this.local = 'copied here'
+        this.focused = true
         this.reads = 0
         this.permission = Object.assign(new EventTarget(), { state: 'granted' })
         this.writeDenied = false
@@ -224,7 +226,7 @@ const component = (() => {
         permissions: { query: async () => browser.permission },
     }
     const host = {}
-    const document = { hasFocus: () => true, activeElement: host }
+    const document = { hasFocus: () => browser.focused, activeElement: host }
     const window = { isSecureContext: true }
     class ClipboardItem {
         constructor (readonly record: Record<string, Blob>) { }
@@ -503,10 +505,14 @@ test('the component, only from the remote: nothing starts the reading again, for
         // What the remote copies is written here once the desktop has the focus, which it has.
         c.remoteCopies('copied there')
         await sleep(350)
-        // The focus back after a while elsewhere: the component writes what waited for it, and reads nothing.
+        browser.focused = false
+        browser.local = 'already on the local clipboard'
         c.remoteCopies('copied there again')
-        c.clipboard.flushFocused()
-        await sleep(350)
+        await c.clipboard.flushFocused()
+        assert.equal(browser.writes.length, 1)
+        browser.focused = true
+        await c.clipboard.flushFocused()
+        assert.equal(await browser.writes[1]?.['text/plain']?.text(), 'copied there again')
         // A paste of files that ends, or fails (the provider's hook either way), several times over.
         for (let i = 0; i < 3; i++) {
             c.provider.onUploadFinished()
