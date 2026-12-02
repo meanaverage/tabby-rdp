@@ -6,13 +6,13 @@ Subject: [PATCH] fix(web): coordinate remote clipboard writes across panes and
 
 Serialize browser writes per document. Check delayed writes against the clipboard before replacing it. Keep server markers private across windows and use a content match only for unmarked writes until a different entry is observed.
 ---
- .../src/services/clipboard.service.ts              |  400 +++++---
- .../src/services/clipboardLifecycle.test.ts        | 1014 ++++++++++++++++++++
+ .../src/services/clipboard.service.ts              |  401 ++++---
+ .../src/services/clipboardLifecycle.test.ts        | 1131 ++++++++++++++++++++
  .../src/services/clipboardPause.test.ts            |    7 +-
- 3 files changed, 1235 insertions(+), 186 deletions(-)
+ 3 files changed, 1353 insertions(+), 186 deletions(-)
 
 diff --git a/web-client/iron-remote-desktop/src/services/clipboard.service.ts b/web-client/iron-remote-desktop/src/services/clipboard.service.ts
-index 8cd4be7d..a77e61b8 100644
+index 8cd4be7d..831e646c 100644
 --- a/web-client/iron-remote-desktop/src/services/clipboard.service.ts
 +++ b/web-client/iron-remote-desktop/src/services/clipboard.service.ts
 @@ -5,6 +5,82 @@ import { ClipboardApiSupported } from '../enums/ClipboardApiSupported';
@@ -291,21 +291,22 @@ index 8cd4be7d..a77e61b8 100644
              // Get blob
              const blobIsString = kind.startsWith('text/');
              const blob = await item.getType(kind);
-@@ -343,43 +468,69 @@ export class ClipboardService {
+@@ -343,43 +468,70 @@ export class ClipboardService {
          return document.hasFocus() && this.remoteDesktopService.hasFocus();
      }
  
 +    // An unavailable read or superseded expectation returns undefined. An opaque item is a real observation (null).
 +    private async readClipboardForWrite(expected: DocumentClipboard['observed']): Promise<ClipboardEntry | undefined> {
 +        if (expected !== this.shared.observed) return undefined;
-+        // Receive-only sessions and suspended monitors rely on the last observation without reading.
++        // An unread clipboard can reuse a comparable entry, but cannot establish a new opaque observation.
++        const unread = expected.entry ?? undefined;
 +        if (this.monitoringSuppressed || this.readPermission?.state === 'denied' ||
-+            (this.resumeOnGrant && !this.resumeOnGrant.signal.aborted)) return expected.entry;
++            (this.resumeOnGrant && !this.resumeOnGrant.signal.aborted)) return unread;
 +        try {
 +            return await readClipboardEntry();
 +        } catch (err) {
 +            if (err instanceof DOMException && err.name === 'NotAllowedError' && this.readPermission?.state !== 'granted') {
-+                return expected.entry;
++                return unread;
 +            }
 +            return undefined;
 +        }
@@ -316,7 +317,7 @@ index 8cd4be7d..a77e61b8 100644
 +    private observeClipboard(entry: ClipboardEntry | undefined): boolean {
 +        if (entry === undefined) return false;
 +        const previous = this.shared.observed.entry;
-+        if (previous === entry || sameEntry(previous, entry)) return entry !== null;
++        if (entry !== null && (previous === entry || sameEntry(previous, entry))) return true;
 +        this.shared.observed = { entry, remote: false };
 +        return false;
 +    }
@@ -392,7 +393,7 @@ index 8cd4be7d..a77e61b8 100644
      }
  
      // This callback is required to send initial clipboard state if available.
-@@ -416,14 +567,19 @@ export class ClipboardService {
+@@ -416,14 +568,19 @@ export class ClipboardService {
          if (this.serverCopied()) {
              return;
          }
@@ -415,7 +416,7 @@ index 8cd4be7d..a77e61b8 100644
          queueMicrotask(() => this.flushFocused());
      }
  
-@@ -434,10 +590,12 @@ export class ClipboardService {
+@@ -434,10 +591,12 @@ export class ClipboardService {
      // Called periodically to monitor clipboard changes
      private async onMonitorClipboard(): Promise<void> {
          const generation = this.monitoringGeneration;
@@ -430,7 +431,7 @@ index 8cd4be7d..a77e61b8 100644
                  return;
              }
  
-@@ -445,102 +603,32 @@ export class ClipboardService {
+@@ -445,102 +604,32 @@ export class ClipboardService {
                  return;
              }
  
@@ -554,7 +555,7 @@ index 8cd4be7d..a77e61b8 100644
              }
          } catch (err) {
              if (!this.isCurrentMonitor(generation)) {
-@@ -555,6 +643,7 @@ export class ClipboardService {
+@@ -555,6 +644,7 @@ export class ClipboardService {
                  if (!this.isCurrentMonitor(generation)) {
                      return;
                  }
@@ -562,7 +563,7 @@ index 8cd4be7d..a77e61b8 100644
                  if (permission?.state !== 'granted') {
                      // Reads need a permission or user activation this loop doesn't have: stop until it's granted.
                      console.warn(`Clipboard monitoring disabled: ${err.message}`);
-@@ -638,8 +727,7 @@ export class ClipboardService {
+@@ -638,8 +728,7 @@ export class ClipboardService {
          // Non-text clipboard data is ignored.
          if (value === '') return;
  
@@ -573,7 +574,7 @@ index 8cd4be7d..a77e61b8 100644
  
      // Firefox specific function. We are using text-only clipboard API here.
 diff --git a/web-client/iron-remote-desktop/src/services/clipboardLifecycle.test.ts b/web-client/iron-remote-desktop/src/services/clipboardLifecycle.test.ts
-index bdfc5efc..d79d58c4 100644
+index bdfc5efc..0acb7c34 100644
 --- a/web-client/iron-remote-desktop/src/services/clipboardLifecycle.test.ts
 +++ b/web-client/iron-remote-desktop/src/services/clipboardLifecycle.test.ts
 @@ -20,10 +20,11 @@ function textData(text: string): ClipboardData {
@@ -683,7 +684,7 @@ index bdfc5efc..d79d58c4 100644
          const write = vi.mocked(navigator.clipboard.write);
          write.mockRejectedValueOnce(new Error('Needs a click'));
          remoteCopies(service, 'older');
-@@ -205,6 +220,900 @@ describe('clipboard lifecycle', () => {
+@@ -205,6 +220,1017 @@ describe('clipboard lifecycle', () => {
          clipboard.dispose();
      });
  
@@ -867,6 +868,29 @@ index bdfc5efc..d79d58c4 100644
 +        clipboard.dispose();
 +    });
 +
++    it('preserves a clipboard cleared after a receive-only copy was queued', async () => {
++        const first = sessionElement();
++        const second = sessionElement();
++        const a = await started(first);
++        const b = await started(second);
++        b.clipboard.suppressMonitoring();
++        first.focus();
++        localCopy('about to be cleared');
++        await vi.advanceTimersByTimeAsync(100);
++        remoteCopies(b.service, 'waiting in B');
++        localItems = [];
++        await vi.advanceTimersByTimeAsync(100);
++        expect(reads).toHaveBeenCalledTimes(2);
++        second.focus();
++        await b.clipboard.flushFocused();
++        expect(reads).toHaveBeenCalledTimes(2);
++        expect(navigator.clipboard.write).not.toHaveBeenCalled();
++        expect(localItems).toEqual([]);
++        expect(b.clipboard.hasRemoteClipboardData()).toBe(true);
++        a.clipboard.dispose();
++        b.clipboard.dispose();
++    });
++
 +    it.each(['deferred write', 'format fallback'])('shares the newer local copy found by a %s before the next poll', async (path) => {
 +        const first = sessionElement();
 +        const second = sessionElement();
@@ -987,26 +1011,120 @@ index bdfc5efc..d79d58c4 100644
 +        clipboard.dispose();
 +    });
 +
-+    it('rechecks a deferred clipboard snapshot after a newer local entry is observed', async () => {
++    it('preserves the newer local text when the poll finishes before the deferred check of that same text', async () => {
 +        const { service, clipboard } = await started();
-+        localCopy('old local entry');
++        const texts = vi.spyOn(module.ClipboardData.prototype, 'addText');
++        vi.spyOn(service, 'onClipboardChanged').mockResolvedValue();
++        localCopy('X');
 +        await vi.advanceTimersByTimeAsync(100);
-+        focused = false;
-+        remoteCopies(service, 'deferred');
-+        await tick();
-+        focused = true;
-+        const held = gate();
-+        const old = localItems;
-+        reads.mockImplementationOnce(async () => { await held.wait; return old; });
++        await deferCopy(service, 'deferred');
++        localCopy('Y');
++        const release = holdNextRead();
 +        const flush = clipboard.flushFocused();
-+        localCopy('new local entry');
 +        await vi.advanceTimersByTimeAsync(100);
-+        held.release();
++        expect(texts.mock.calls).toEqual([['text/plain', 'X'], ['text/plain', 'Y']]);
++        release();
 +        await flush;
-+        await tick();
-+        expect(written).toEqual([]);
++        expect(navigator.clipboard.write).not.toHaveBeenCalled();
++        expect(await (await localItems[0].getType('text/plain')).text()).toBe('Y');
 +        expect(clipboard.hasRemoteClipboardData()).toBe(true);
 +        clipboard.dispose();
++    });
++
++    function opaqueItem(value: string) {
++        return new ClipboardItem({ 'application/octet-stream': new Blob([value]) });
++    }
++
++    it.each(['text', 'opaque'])('discards a slow poll when a deferred check observes a newer %s item first', async (kind) => {
++        const { service, clipboard } = await started();
++        const sent = vi.spyOn(service, 'onClipboardChanged').mockResolvedValue();
++        if (kind === 'opaque') localItems = [opaqueItem('first')];
++        else localCopy('X');
++        await vi.advanceTimersByTimeAsync(100);
++        sent.mockClear();
++
++        await deferCopy(service, 'deferred');
++        localCopy('X');
++        const release = holdNextRead();
++        await vi.advanceTimersByTimeAsync(100);
++        expect(reads).toHaveBeenCalledTimes(2);
++        if (kind === 'opaque') localItems = [opaqueItem('second')];
++        else localCopy('Y');
++        await clipboard.flushFocused();
++        expect(reads).toHaveBeenCalledTimes(3);
++        expect(clipboard.hasRemoteClipboardData()).toBe(true);
++        release();
++        await tick();
++        expect(sent).not.toHaveBeenCalled();
++        expect(navigator.clipboard.write).not.toHaveBeenCalled();
++        clipboard.dispose();
++    });
++
++    it('keeps an opaque poll current when a slow deferred check returns older text', async () => {
++        const first = sessionElement();
++        const second = sessionElement();
++        const a = await started(first);
++        const b = await started(second);
++        b.clipboard.suppressMonitoring();
++        first.focus();
++        localItems = [opaqueItem('first')];
++        await vi.advanceTimersByTimeAsync(100);
++        await deferCopy(a.service, 'waiting in A');
++        localCopy('stale text');
++        const release = holdNextRead();
++        const flush = a.clipboard.flushFocused();
++        const newer = opaqueItem('second');
++        localItems = [newer];
++        await vi.advanceTimersByTimeAsync(100);
++        expect(reads).toHaveBeenCalledTimes(3);
++        release();
++        await flush;
++        expect(a.clipboard.hasRemoteClipboardData()).toBe(true);
++
++        remoteCopies(b.service, 'waiting in B');
++        second.focus();
++        await b.clipboard.flushFocused();
++        expect(reads).toHaveBeenCalledTimes(3);
++        expect(navigator.clipboard.write).not.toHaveBeenCalled();
++        expect(localItems[0]).toBe(newer);
++        expect(b.clipboard.hasRemoteClipboardData()).toBe(true);
++        a.clipboard.dispose();
++        b.clipboard.dispose();
++    });
++
++    it.each(['receive-only', 'permission denied', 'read rejected'])('keeps a valid poll across a %s check of an opaque clipboard', async (mode) => {
++        const first = sessionElement();
++        const second = sessionElement();
++        const a = await started(first);
++        const sent = vi.spyOn(a.service, 'onClipboardChanged').mockResolvedValue();
++        const texts = vi.spyOn(module.ClipboardData.prototype, 'addText');
++        const permission = Object.assign(new EventTarget(), { state: mode === 'permission denied' ? 'denied' : 'prompt' });
++        vi.stubGlobal('navigator', { ...navigator, permissions: { query: async () => permission } });
++        const b = await started(second);
++        if (mode === 'receive-only') b.clipboard.suppressMonitoring();
++
++        first.focus();
++        localItems = [opaqueItem('previous')];
++        await vi.advanceTimersByTimeAsync(100);
++        remoteCopies(b.service, 'waiting in B');
++        localCopy('current local text');
++        const release = holdNextRead();
++        await vi.advanceTimersByTimeAsync(100);
++        expect(reads).toHaveBeenCalledTimes(2);
++        second.focus();
++        if (mode === 'read rejected') reads.mockRejectedValueOnce(new DOMException('Read denied', 'NotAllowedError'));
++        await b.clipboard.flushFocused();
++        expect(reads).toHaveBeenCalledTimes(mode === 'read rejected' ? 3 : 2);
++        expect(b.clipboard.hasRemoteClipboardData()).toBe(true);
++        expect(navigator.clipboard.write).not.toHaveBeenCalled();
++
++        first.focus();
++        release();
++        await tick();
++        expect(texts.mock.calls).toEqual([['text/plain', 'current local text']]);
++        expect(sent).toHaveBeenCalledOnce();
++        a.clipboard.dispose();
++        b.clipboard.dispose();
 +    });
 +
 +    it('flushes a deferred remote copy without reading when monitoring is suppressed', async () => {
@@ -1584,7 +1702,7 @@ index bdfc5efc..d79d58c4 100644
      it('commits slow and newer remote writes in order and waits for focus before writing only the latest copy', async () => {
          const { service, clipboard } = await started();
          const release = holdNextWrite();
-@@ -257,14 +1166,20 @@ describe('clipboard lifecycle', () => {
+@@ -257,14 +1283,20 @@ describe('clipboard lifecycle', () => {
                  await held.wait;
                  written.push(text);
              });
@@ -1606,7 +1724,7 @@ index bdfc5efc..d79d58c4 100644
          held.release();
          await saving;
          expect(clipboard.hasRemoteClipboardData()).toBe(true);
-@@ -328,6 +1243,20 @@ describe('clipboard lifecycle', () => {
+@@ -328,6 +1360,20 @@ describe('clipboard lifecycle', () => {
          return { service, clipboard, reconnect, attempts, ...await reconnect() };
      }
  
@@ -1627,7 +1745,7 @@ index bdfc5efc..d79d58c4 100644
      it('stops monitoring when the session ends on its own', async () => {
          const { clipboard, endSession, running } = await connectClipboard();
          reads.mockClear();
-@@ -350,8 +1279,12 @@ describe('clipboard lifecycle', () => {
+@@ -350,8 +1396,12 @@ describe('clipboard lifecycle', () => {
          reads.mockRejectedValueOnce(new DOMException('Read permission denied.', 'NotAllowedError'));
          await vi.advanceTimersByTimeAsync(500);
          expect(reads).toHaveBeenCalledTimes(1);
@@ -1640,7 +1758,7 @@ index bdfc5efc..d79d58c4 100644
          expect(written).toEqual(['copied while reads were denied']);
          expect(clipboard.hasRemoteClipboardData()).toBe(false);
          clipboard.dispose();
-@@ -370,9 +1303,15 @@ describe('clipboard lifecycle', () => {
+@@ -370,9 +1420,15 @@ describe('clipboard lifecycle', () => {
          permission.dispatchEvent(new Event('change'));
          await vi.advanceTimersByTimeAsync(100);
          expect(reads).toHaveBeenCalledTimes(1);
@@ -1657,7 +1775,7 @@ index bdfc5efc..d79d58c4 100644
          clipboard.dispose();
      });
  
-@@ -401,6 +1340,31 @@ describe('clipboard lifecycle', () => {
+@@ -401,6 +1457,31 @@ describe('clipboard lifecycle', () => {
          first.clipboard.dispose();
      });
  
@@ -1689,7 +1807,7 @@ index bdfc5efc..d79d58c4 100644
      it('isolates overlapping connections, pending permission queries and late run completions', async () => {
          const first = await connectClipboard();
          const denied = Object.assign(new EventTarget(), { state: 'denied' });
-@@ -438,7 +1402,7 @@ describe('clipboard lifecycle', () => {
+@@ -438,7 +1519,7 @@ describe('clipboard lifecycle', () => {
          expect(hide).not.toHaveBeenCalled();
          expect(forced).not.toHaveBeenCalled();
          expect(updates).toHaveBeenCalledTimes(1);

@@ -3893,13 +3893,13 @@ class Is {
   // An unavailable read or superseded expectation returns undefined. An opaque item is a real observation (null).
   async readClipboardForWrite(e) {
     var _a2, _b2;
-    if (e === this.shared.observed) {
-      if (this.monitoringSuppressed || ((_a2 = this.readPermission) == null ? void 0 : _a2.state) === "denied" || this.resumeOnGrant && !this.resumeOnGrant.signal.aborted) return e.entry;
-      try {
-        return await mi();
-      } catch (i) {
-        return i instanceof DOMException && i.name === "NotAllowedError" && ((_b2 = this.readPermission) == null ? void 0 : _b2.state) !== "granted" ? e.entry : void 0;
-      }
+    if (e !== this.shared.observed) return;
+    const i = e.entry ?? void 0;
+    if (this.monitoringSuppressed || ((_a2 = this.readPermission) == null ? void 0 : _a2.state) === "denied" || this.resumeOnGrant && !this.resumeOnGrant.signal.aborted) return i;
+    try {
+      return await mi();
+    } catch (r) {
+      return r instanceof DOMException && r.name === "NotAllowedError" && ((_b2 = this.readPermission) == null ? void 0 : _b2.state) !== "granted" ? i : void 0;
     }
   }
   // Call only after the read's focus, session and document state have been rechecked.
@@ -3907,7 +3907,7 @@ class Is {
   observeClipboard(e) {
     if (e === void 0) return false;
     const i = this.shared.observed.entry;
-    return i === e || Bs(i, e) ? e !== null : (this.shared.observed = { entry: e, remote: false }, false);
+    return e !== null && (i === e || Bs(i, e)) ? true : (this.shared.observed = { entry: e, remote: false }, false);
   }
   /** Write the latest automatic copy once its session has the focus and the previous write has settled. */
   async flushFocused() {
