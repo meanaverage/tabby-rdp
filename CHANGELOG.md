@@ -1,8 +1,9 @@
 # Changelog
 
-## 0.6.5 (unreleased)
+## 0.7.0-beta.1 (unreleased)
 
 **Changed**
+- Rebase the bundled IronRDP client on the upstream web component 0.12.0 and RDP backend 0.8.0.
 - Update the bundled FreeRDP and WinPR WebAssembly build to 3.34.1.
 - Update the WebSocket transport library `ws` to 8.23.0, Angular to 22.3.0 and Playwright to 1.65.1.
 

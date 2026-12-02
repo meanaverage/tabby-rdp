@@ -1,0 +1,210 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: meanaverage <aaronhritz@gmail.com>
+Date: Tue, 1 Dec 2026 22:18:47 -0800
+Subject: [PATCH] Complete the November web integration cleanup
+
+---
+ crates/ironrdp-dvc/src/server.rs           |  6 +++++-
+ crates/ironrdp-graphics/src/progressive.rs | 12 +----------
+ crates/ironrdp-rdpdr/src/pdu/efs.rs        |  6 +++---
+ crates/ironrdp-svc/src/lib.rs              | 24 ++++++++++++++++++----
+ crates/ironrdp-testsuite-core/tests/svc.rs |  2 +-
+ crates/ironrdp-web/src/session.rs          | 16 ++++++++++++---
+ 6 files changed, 43 insertions(+), 23 deletions(-)
+
+diff --git a/crates/ironrdp-dvc/src/server.rs b/crates/ironrdp-dvc/src/server.rs
+index 698a932d..09718b0f 100644
+--- a/crates/ironrdp-dvc/src/server.rs
++++ b/crates/ironrdp-dvc/src/server.rs
+@@ -492,7 +492,11 @@ impl DrdynvcServer {
+             }
+         }
+         let mut resp = Vec::new();
+-        if let Some(complete) = c.complete_data.process_data(data, usize::MAX).map_err(|e| decode_err!(e))? {
++        if let Some(complete) = c
++            .complete_data
++            .process_data(data, usize::MAX)
++            .map_err(|e| decode_err!(e))?
++        {
+             if max_message_size.is_some_and(|max_message_size| max_message_size < complete.len()) {
+                 return Ok(self.close_for_message_limit(channel_id, complete.len()));
+             }
+diff --git a/crates/ironrdp-graphics/src/progressive.rs b/crates/ironrdp-graphics/src/progressive.rs
+index 240f8de7..d21535a8 100644
+--- a/crates/ironrdp-graphics/src/progressive.rs
++++ b/crates/ironrdp-graphics/src/progressive.rs
+@@ -1304,8 +1304,6 @@ fn count_bitmap_tiles(count: &mut usize, tiles: usize, limit: usize) -> Result<(
+ 
+ /// What [`ProgressiveDecoder::decode_bitmap`] learns of a stream reading it whole.
+ struct StreamSurvey {
+-    /// The band layout of the stream's first CONTEXT block, if it has one.
+-    reduce_extrapolate: Option<bool>,
+     /// Number of tile blocks in the REGION blocks of the stream's first frame.
+     first_frame_tiles: usize,
+ }
+@@ -1315,20 +1313,12 @@ struct StreamSurvey {
+ fn survey_stream(bitmap_data: &[u8]) -> Result<StreamSurvey, ProgressiveDecodeError> {
+     use ironrdp_pdu::codecs::rfx::progressive::{ProgressiveStreamBlock, decode_progressive_stream_blocks};
+ 
+-    let mut survey = StreamSurvey {
+-        reduce_extrapolate: None,
+-        first_frame_tiles: 0,
+-    };
++    let mut survey = StreamSurvey { first_frame_tiles: 0 };
+     let mut first_frame = FirstFrame::default();
+     for block in decode_progressive_stream_blocks(bitmap_data) {
+         let block = block?;
+         let in_first_frame = first_frame.holds(&block);
+         match block {
+-            ProgressiveStreamBlock::Context(context) => {
+-                if survey.reduce_extrapolate.is_none() {
+-                    survey.reduce_extrapolate = Some(context.uses_reduce_extrapolate());
+-                }
+-            }
+             ProgressiveStreamBlock::Region { header, tiles } => {
+                 for tile in tiles {
+                     tile?;
+diff --git a/crates/ironrdp-rdpdr/src/pdu/efs.rs b/crates/ironrdp-rdpdr/src/pdu/efs.rs
+index d7bf7309..06797dd8 100644
+--- a/crates/ironrdp-rdpdr/src/pdu/efs.rs
++++ b/crates/ironrdp-rdpdr/src/pdu/efs.rs
+@@ -1823,8 +1823,6 @@ impl NtStatus {
+     pub const LOCK_NOT_GRANTED: Self = Self(0xC000_0055);
+     /// STATUS_DISK_FULL
+     pub const DISK_FULL: Self = Self(0xC000_007F);
+-    /// STATUS_INSUFFICIENT_RESOURCES
+-    pub const INSUFFICIENT_RESOURCES: Self = Self(0xC000_009A);
+     /// STATUS_FILE_IS_A_DIRECTORY
+     pub const FILE_IS_A_DIRECTORY: Self = Self(0xC000_00BA);
+     /// STATUS_CANCELLED
+@@ -1833,6 +1831,8 @@ impl NtStatus {
+     pub const DELETE_PENDING: Self = Self(0xC000_0056);
+     /// STATUS_MEDIA_WRITE_PROTECTED
+     pub const MEDIA_WRITE_PROTECTED: Self = Self(0xC000_00A2);
++    /// STATUS_INSUFFICIENT_RESOURCES
++    pub const INSUFFICIENT_RESOURCES: Self = Self(0xC000_009A);
+ }
+ 
+ impl Debug for NtStatus {
+@@ -1860,11 +1860,11 @@ impl Debug for NtStatus {
+             NtStatus::SHARING_VIOLATION => write!(f, "STATUS_SHARING_VIOLATION"),
+             NtStatus::LOCK_NOT_GRANTED => write!(f, "STATUS_LOCK_NOT_GRANTED"),
+             NtStatus::DISK_FULL => write!(f, "STATUS_DISK_FULL"),
+-            NtStatus::INSUFFICIENT_RESOURCES => write!(f, "STATUS_INSUFFICIENT_RESOURCES"),
+             NtStatus::FILE_IS_A_DIRECTORY => write!(f, "STATUS_FILE_IS_A_DIRECTORY"),
+             NtStatus::CANCELLED => write!(f, "STATUS_CANCELLED"),
+             NtStatus::DELETE_PENDING => write!(f, "STATUS_DELETE_PENDING"),
+             NtStatus::MEDIA_WRITE_PROTECTED => write!(f, "STATUS_MEDIA_WRITE_PROTECTED"),
++            NtStatus::INSUFFICIENT_RESOURCES => write!(f, "STATUS_INSUFFICIENT_RESOURCES"),
+             _ => write!(f, "NtStatus({:#010X})", self.0),
+         }
+     }
+diff --git a/crates/ironrdp-svc/src/lib.rs b/crates/ironrdp-svc/src/lib.rs
+index 9f7ef9f6..723ec985 100644
+--- a/crates/ironrdp-svc/src/lib.rs
++++ b/crates/ironrdp-svc/src/lib.rs
+@@ -170,7 +170,11 @@ impl StaticVirtualChannel {
+ 
+     /// Bounds this channel's messages by `max_message_size` unless its processor sets a limit of its own.
+     fn apply_set_max_message_size(&mut self, max_message_size: Option<usize>) {
+-        self.chunk_processor.max_message_size = self.channel_processor.max_message_size().or(max_message_size).or(Some(DEFAULT_MAX_MESSAGE_SIZE));
++        self.chunk_processor.max_message_size = self
++            .channel_processor
++            .max_message_size()
++            .or(max_message_size)
++            .or(Some(DEFAULT_MAX_MESSAGE_SIZE));
+     }
+ 
+     pub fn compression_condition(&self) -> CompressionCondition {
+@@ -528,10 +532,22 @@ impl ChunkProcessor {
+         }
+         if self.message_context.is_some() {
+             if received_length > self.chunked_pdu.capacity() {
+-                let capacity = self.chunked_pdu.capacity().saturating_mul(2).min(expected_length).max(received_length);
+-                if self.chunked_pdu.try_reserve_exact(capacity - self.chunked_pdu.len()).is_err() {
++                let capacity = self
++                    .chunked_pdu
++                    .capacity()
++                    .saturating_mul(2)
++                    .min(expected_length)
++                    .max(received_length);
++                if self
++                    .chunked_pdu
++                    .try_reserve_exact(capacity - self.chunked_pdu.len())
++                    .is_err()
++                {
+                     self.clear_sequence();
+-                    return Err(ironrdp_core::other_err!("ChunkProcessor", "out of memory for a channel message"));
++                    return Err(ironrdp_core::other_err!(
++                        "ChunkProcessor",
++                        "out of memory for a channel message"
++                    ));
+                 }
+             }
+             self.chunked_pdu.extend_from_slice(chunk);
+diff --git a/crates/ironrdp-testsuite-core/tests/svc.rs b/crates/ironrdp-testsuite-core/tests/svc.rs
+index 20973fa5..1ab2cb01 100644
+--- a/crates/ironrdp-testsuite-core/tests/svc.rs
++++ b/crates/ironrdp-testsuite-core/tests/svc.rs
+@@ -1,12 +1,12 @@
+ use core::error::Error as _;
+ 
+-use ironrdp_core::{DecodeError, DecodeErrorKind, ReadCursor, decode, decode_cursor, encode_vec};
+ use ironrdp_cliprdr::CliprdrClient;
+ use ironrdp_cliprdr::backend::CliprdrBackend;
+ use ironrdp_cliprdr::pdu::{
+     ClipboardFormat, ClipboardGeneralCapabilityFlags, FileContentsRequest, FileContentsResponse, FormatDataRequest,
+     FormatDataResponse, LockDataId,
+ };
++use ironrdp_core::{DecodeError, DecodeErrorKind, ReadCursor, decode, decode_cursor, encode_vec};
+ use ironrdp_dvc::DrdynvcClient;
+ use ironrdp_pdu::gcc::{ChannelName, ChannelOptions};
+ use ironrdp_pdu::rdp::headers::ShareControlHeader;
+diff --git a/crates/ironrdp-web/src/session.rs b/crates/ironrdp-web/src/session.rs
+index 91a33f4b..99192190 100644
+--- a/crates/ironrdp-web/src/session.rs
++++ b/crates/ironrdp-web/src/session.rs
+@@ -1409,7 +1409,12 @@ impl iron_remote_desktop::Session for Session {
+             // so `gui.draw` never blits post-reset regions onto stale canvas bounds; only the
+             // size decision (`canvas_resize`) is unit-tested, not the loop placement.
+             // Check dynamic resize against an EGFX-capable server when changing this loop.
+-            sync_canvas(&mut gui, &image, &mut framebuffer_size, self.canvas_resized_callback.as_ref())?;
++            sync_canvas(
++                &mut gui,
++                &image,
++                &mut framebuffer_size,
++                self.canvas_resized_callback.as_ref(),
++            )?;
+             // H.264 the graphics pipeline received goes to the decoder right away, so decoding overlaps
+             // with receiving what follows.
+             if let Some(h264) = &h264 {
+@@ -1573,7 +1578,12 @@ impl iron_remote_desktop::Session for Session {
+                                 drop(image);
+                                 ensure_framebuffer_allocatable(desktop_size)?;
+                                 image = DecodedImage::new(PixelFormat::RgbA32, desktop_size.width, desktop_size.height);
+-                                sync_canvas(&mut gui, &image, &mut framebuffer_size, self.canvas_resized_callback.as_ref())?;
++                                sync_canvas(
++                                    &mut gui,
++                                    &image,
++                                    &mut framebuffer_size,
++                                    self.canvas_resized_callback.as_ref(),
++                                )?;
+                                 if !active_stage.reactivate(
+                                     connection_activation.io_channel_id(),
+                                     connection_activation.user_channel_id(),
+@@ -2162,7 +2172,6 @@ fn macos_major_version_from_user_agent(user_agent: &str) -> Option<u32> {
+         .and_then(|major| major.parse().ok())
+ }
+ 
+-
+ fn attach_audio_and_printer_channels(
+     connector: &mut ClientConnector,
+     audio_backend: Option<crate::audio::WasmAudioBackend>,
+@@ -2697,6 +2706,7 @@ mod tests {
+             &mut connector,
+             audio.then(|| crate::audio::WasmAudioBackend::new(tx.clone())),
+             printer.then(|| WasmPrinterBackend::new(crate::printer::WasmPrinterMessageProxy::new(tx.clone()))),
++            None,
+             7,
+             "Test printer".to_owned(),
+             DEFAULT_PRINTER_DRIVER_NAME.to_owned(),

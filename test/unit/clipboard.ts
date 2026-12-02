@@ -200,7 +200,7 @@ const component = (() => {
     const text = readFileSync(root + 'vendor/iron-remote-desktop.js', 'utf8')
     // The component makes them as `l = new On(o()), a = new Mn(l, o()), u = new Ln(l, a)` (the names are minified). A
     // build of IronRDP that makes them otherwise fails here on purpose: what the modes enforce rests on this code.
-    const made = /(\w+) = new (\w+)\((\w+)\(\)\), (\w+) = new (\w+)\(\1, \3\(\)\), (\w+) = new (\w+)\(\1, \4\)/.exec(text)
+    const made = /([\w$]+) = new ([\w$]+)\(([\w$]+)\(\)\), ([\w$]+) = new ([\w$]+)\(\1, \3\(\)\), ([\w$]+) = new ([\w$]+)\(\1, \4\)/.exec(text)
     assert.ok(made, 'finds where the component makes its services')
     const body = text.replace(/\nexport \{[^}]*\};?\s*$/, '\n') +
         `\nreturn { RemoteDesktopService: ${made[2]}, ClipboardService: ${made[5]}, PublicAPI: ${made[7]} };`
@@ -246,7 +246,7 @@ async function connect (mode: string) {
     const callbacks: Record<string, (...args: any[]) => any> = {}
     const sent: ClipboardData[] = []
     class SessionBuilder { }
-    for (const name of ['proxyAddress', 'destination', 'serverDomain', 'password', 'authToken', 'username', 'renderCanvas',
+    for (const name of ['proxyAddress', 'webSocketProtocols', 'destination', 'serverDomain', 'password', 'authToken', 'username', 'renderCanvas',
         'setCursorStyleCallbackContext', 'setCursorStyleCallback', 'canvasResizedCallback', 'desktopSize', 'extension',
         'remoteClipboardChangedCallback', 'forceClipboardUpdateCallback']) {
         (SessionBuilder.prototype as any)[name] = function (arg: any) {

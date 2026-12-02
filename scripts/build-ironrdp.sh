@@ -142,8 +142,8 @@ fi
 
 # --locked: dependencies at the versions in Cargo.lock (as the patches leave it), never newer ones.
 (cd crates/ironrdp-web && wasm-pack build --target web -- --locked)
-(cd web-client/iron-remote-desktop && npm ci --no-audit --no-fund && npm run build)
-(cd web-client/iron-remote-desktop-rdp && npm ci --no-audit --no-fund && npm run build-alone)
+(cd web-client/iron-remote-desktop && npm ci --no-audit --no-fund && npm run build -- --mode tabby)
+(cd web-client/iron-remote-desktop-rdp && npm ci --no-audit --no-fund && npm run build-alone -- --mode tabby)
 
 cp web-client/iron-remote-desktop/dist/iron-remote-desktop.js "$ROOT/vendor/"
 # Vite's library build inlines the WebAssembly as one ~7 MB base64 data URL, which package scanners flag as
