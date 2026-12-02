@@ -471,6 +471,29 @@ function leftOutNote (leftOut: number, cut: boolean): string {
         + (cut ? `\nLeft out: what is past a paste's limits (${MAX_ENTRIES.toLocaleString('en')} files and folders, ${MAX_DEPTH} folders deep)` : '')
 }
 
+/** Builds a desktop notice. Its owner positions it and decides when to replace or remove it. */
+export function createDesktopToast (text: string, actions: { label: string, run: () => void }[], dismiss?: () => void): HTMLElement {
+    const el = document.createElement('div')
+    el.className = 'trd-toast'
+    const label = document.createElement('div')
+    label.className = 'trd-toast-text'
+    label.textContent = text
+    el.append(label, ...actions.map(action => {
+        const button = document.createElement('button')
+        button.className = 'btn btn-primary'
+        button.textContent = action.label
+        button.addEventListener('click', () => action.run())
+        return button
+    }))
+    const close = document.createElement('button')
+    close.className = 'btn btn-link'
+    close.textContent = '×'
+    close.title = 'Dismiss'
+    close.addEventListener('click', dismiss ?? (() => el.remove()))
+    el.append(close)
+    return el
+}
+
 /**
  * Files through the clipboard, with IronRDP's RdpFileTransferProvider: files dropped on the desktop (or
  * picked) are offered on the remote clipboard, to paste there; files copied on the remote can be saved to
@@ -1136,24 +1159,7 @@ export class FileTransfer {
     toast (text: string, actions: { label: string, run: () => void }[] = [], hideAfter = 6000): void {
         clearTimeout(this.toastTimer)
         this.toastEl?.remove()
-        const el = document.createElement('div')
-        el.className = 'trd-toast'
-        const label = document.createElement('div')
-        label.className = 'trd-toast-text'
-        label.textContent = text
-        el.append(label, ...actions.map(action => {
-            const button = document.createElement('button')
-            button.className = 'btn btn-primary'
-            button.textContent = action.label
-            button.addEventListener('click', () => action.run())
-            return button
-        }))
-        const close = document.createElement('button')
-        close.className = 'btn btn-link'
-        close.textContent = '×'
-        close.title = 'Dismiss'
-        close.addEventListener('click', () => el.remove())
-        el.append(close)
+        const el = createDesktopToast(text, actions)
         this.overlay.appendChild(el)
         this.toastEl = el
         if (hideAfter) {

@@ -9,10 +9,12 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import Module, { createRequire } from 'node:module'
+import { EventEmitter } from 'node:events'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { FakeElement, installDocument } from './support/dom.js'
 
 const require = createRequire(import.meta.url)
 
@@ -41,7 +43,7 @@ const load = (Module as any)._load
     return request in stubs ? stubs[request] : load.call(this, request, ...rest)
 }
 const { Subject } = require('rxjs')
-const { RemoteDesktopService } = require('../../dist/desktop.service.js')
+const { DesktopSession, RemoteDesktopService } = require('../../dist/desktop.service.js')
 const { RemoteTargets } = require('../../dist/targets.js')
 const { RDPProfilesService } = require('../../dist/rdpProfile.js')
 const { ownClipboard } = require('../../dist/clipboard.js')
@@ -155,6 +157,98 @@ test('a paste of files ending starts the reading of this computer\'s clipboard a
     assert.deepEqual(calls, ['resume'])
 })
 
+test('the connected desktop guards clipboard recovery and leaves a new file offer in place after retry', async t => {
+    const { svc, config } = service({ clipboard: 'both' })
+    const { body, restore } = installDocument()
+    const pane = {}
+    const spec = desktop('both').spec
+    const session = new DesktopSession(body, 'desktop', spec)
+    t.after(() => {
+        try { session.endConnection(false) } finally { restore() }
+    })
+    svc.sessions.set(pane, session)
+
+    let pending = true
+    let remoteCopied = () => { }
+    let finishWrite!: () => void
+    const write = new Promise<void>(resolve => { finishWrite = resolve })
+    let writes = 0
+    const ui = {
+        enableFileTransfer (provider: any) {
+            provider.onUploadStarted = () => { }
+            provider.onUploadFinished = () => { }
+        },
+        setEnableClipboard () { },
+        async setClipboardPaused () { },
+        shutdown () { },
+        onClipboardRemoteUpdateCallback (callback: () => void) { remoteCopied = callback },
+        hasRemoteClipboardData: () => pending,
+        async saveRemoteClipboardData () {
+            writes++
+            await write
+            pending = false
+        },
+    }
+    let ready = () => { }
+    const element = Object.assign(new FakeElement('iron-remote-desktop'), {
+        setAttribute () { },
+        addEventListener (name: string, handler: (event: unknown) => void) {
+            assert.equal(name, 'ready')
+            ready = () => handler({ detail: { irgUserInteraction: ui } })
+        },
+    })
+    const create = document.createElement.bind(document)
+    ;(globalThis as any).document.createElement = (tag: string) => tag === 'iron-remote-desktop' ? element : create(tag)
+    const replace = session.host.replaceChildren.bind(session.host)
+    session.host.replaceChildren = (...children: FakeElement[]) => {
+        replace(...children)
+        if (children.includes(element)) { ready() }
+    }
+    session.overlay.getBoundingClientRect = () => { throw new Error('stopped after clipboard setup') }
+    const rdp = {
+        Backend: {},
+        RdpFileTransferProvider: class extends EventEmitter {
+            handleFileContentsRequest () { }
+            dispose () { this.removeAllListeners() }
+        },
+    }
+    // Run the real connection setup and stop before sizing or connecting to a server.
+    const outcome = await svc.runConnection(pane, { key: 'rdp', label: 'Win' }, spec, session, rdp,
+        { credentials: { username: 'u', password: 'p' } }, new AbortController().signal, () => { })
+    assert.equal(outcome.error, 'stopped after clipboard setup')
+    session.state = 'connected'
+
+    remoteCopied()
+    const copy = svc.pendingClipboardCopy(pane)
+    assert.ok(copy)
+    const button = (label: string) => (session.overlay as FakeElement).querySelectorAll('button').find(el => el.textContent === label)
+    assert.ok(button('Copy from remote desktop'))
+    session.setViewOnly(true)
+    assert.equal(svc.pendingClipboardCopy(pane), undefined)
+    await copy()
+    session.setViewOnly(false)
+    config.store.remoteDesktop.clipboard = 'off'
+    assert.equal(svc.pendingClipboardCopy(pane), undefined)
+    await copy()
+    assert.equal(writes, 0)
+    config.store.remoteDesktop.clipboard = 'both'
+
+    const retry = copy()
+    assert.equal(writes, 1)
+    session.files.provider.emit('files-available', [{ name: 'example.txt', isDirectory: false }])
+    const save = button('Save to Downloads')
+    assert.ok(save)
+    finishWrite()
+    await retry
+    assert.equal(button('Save to Downloads'), save)
+    assert.equal((session.overlay as FakeElement).querySelector('.trd-clipboard-toast')?.querySelector('.trd-toast-text')?.textContent,
+        "Copied to this computer's clipboard.")
+    session.endConnection(false)
+    assert.equal(session.pendingClipboardCopy, undefined)
+    assert.equal(session.clipboardToastTimer, undefined)
+    assert.deepEqual(session.overlay.querySelectorAll('.trd-toast'), [])
+})
+
 /**
  * run() as far as the clipboard is set up, for a desktop with its own clipboard (`own`, or none) under the setting
  * `setting`, the component stubbed: the mode the connection gets, and what was turned off in the component.
@@ -226,7 +320,6 @@ test('a new RDP profile made from the template follows the clipboard of its type
 })
 
 test('view only pauses IronRDP\'s clipboard and ending it resumes it; FreeRDP\'s (no such call) pauses itself', async () => {
-    const { DesktopSession } = require('../../dist/desktop.service.js')
     const calls: boolean[] = []
     let failing = false
     const session = Object.assign(Object.create(DesktopSession.prototype), {
