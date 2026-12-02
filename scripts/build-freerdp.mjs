@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const manifest = JSON.parse(readFileSync(join(root, 'native/freerdp-source.json')))
+const railPatch = 'native/patches/3.34.1-guard-rail-ipc.patch'
 const args = process.argv.slice(2)
 const prefixIndex = args.indexOf('--openssl-prefix')
 let openssl = prefixIndex >= 0 ? args.splice(prefixIndex, 2)[1] : process.env.OPENSSL_ROOT_DIR
@@ -31,6 +32,7 @@ if (createHash('sha256').update(readFileSync(archive)).digest('hex') !== manifes
 // Re-extract the verified source on every build, so stale local source edits cannot enter the artifact.
 rmSync(source, { recursive: true, force: true })
 run('cmake', ['-E', 'tar', 'xzf', archive], { cwd: work })
+run('git', ['apply', `--directory=.qa/freerdp-build/FreeRDP-${manifest.version}`, railPatch])
 run('cmake', ['-S', join(root, 'native'), '-B', build, '-DCMAKE_BUILD_TYPE=Release', `-DOPENSSL_ROOT_DIR=${openssl}`, `-DFREERDP_SOURCE_DIR=${source}`, ...args])
 run('cmake', ['--build', build, '--config', 'Release', '--parallel', '8', '--target', 'tabby-freerdp'])
 
@@ -120,7 +122,7 @@ if (process.platform === 'darwin') {
 const version = output(join(stage, executable), ['--version'])
 const artifacts = walk(stage).map(p => ({ path: p.slice(stage.length + 1).replaceAll('\\', '/'), sha256: createHash('sha256').update(readFileSync(p)).digest('hex') }))
 const buildSources = Object.fromEntries(['native/main.c', 'native/options.cmake', 'native/CMakeLists.txt', 'scripts/build-freerdp.mjs',
-    'native/openssl-source.json', 'scripts/build-freerdp-ci.mjs'].map(p =>
+    'native/openssl-source.json', 'scripts/build-freerdp-ci.mjs', railPatch].map(p =>
     [p, createHash('sha256').update(readFileSync(join(root, p))).digest('hex')]))
 const opensslSource = join(openssl, 'tabby-source.json')
 writeFileSync(join(stage, 'BUILD.json'), JSON.stringify({ source: manifest,

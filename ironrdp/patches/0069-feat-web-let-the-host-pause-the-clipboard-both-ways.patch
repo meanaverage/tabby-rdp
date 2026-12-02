@@ -73,11 +73,11 @@ index 02231b15..b841bf0f 100644
              enableFileTransfer: this.enableFileTransfer.bind(this),
          };
 diff --git a/web-client/iron-remote-desktop/src/services/clipboard.service.ts b/web-client/iron-remote-desktop/src/services/clipboard.service.ts
-index 65bd4cb3..c00e4df1 100644
+index 12798e03..646a1686 100644
 --- a/web-client/iron-remote-desktop/src/services/clipboard.service.ts
 +++ b/web-client/iron-remote-desktop/src/services/clipboard.service.ts
-@@ -36,6 +36,13 @@ export class ClipboardService {
-     private monitorTimer?: ReturnType<typeof setTimeout>;
+@@ -38,6 +38,13 @@ export class ClipboardService {
+     private resumeOnGrant?: AbortController;
      // Only the latest remote clipboard content is written once the window has the focus again.
      private pendingFocus: (() => Promise<void> | void) | null = null;
 +    // While paused (see setPaused), the clipboard goes neither way.
@@ -90,7 +90,7 @@ index 65bd4cb3..c00e4df1 100644
  
      constructor(remoteDesktopService: RemoteDesktopService, module: RemoteDesktopModule) {
          this.remoteDesktopService = remoteDesktopService;
-@@ -59,6 +66,37 @@ export class ClipboardService {
+@@ -61,6 +68,37 @@ export class ClipboardService {
          this.monitoringSuppressed = false;
      }
  
@@ -128,7 +128,7 @@ index 65bd4cb3..c00e4df1 100644
      /**
       * Stops the monitoring loop and drops the clipboard write waiting for focus, until the next session starts.
       */
-@@ -204,6 +242,9 @@ export class ClipboardService {
+@@ -221,6 +259,9 @@ export class ClipboardService {
      // Sends local clipboard's content to the server.
      // Returns the result of the operation. On failure, it additionally raises an error session event.
      async sendClipboardData(): Promise<void> {
@@ -138,7 +138,7 @@ index 65bd4cb3..c00e4df1 100644
          if (this.ClipboardApiSupported !== ClipboardApiSupported.Full) {
              return await this.ffSendClipboardData();
          }
-@@ -241,6 +282,7 @@ export class ClipboardService {
+@@ -258,6 +299,7 @@ export class ClipboardService {
  
          if (!clipboardData.isEmpty()) {
              this.lastSentClipboardData = clipboardData;
@@ -146,7 +146,7 @@ index 65bd4cb3..c00e4df1 100644
              await this.remoteDesktopService.onClipboardChanged(clipboardData);
          }
      }
-@@ -329,9 +371,13 @@ export class ClipboardService {
+@@ -346,9 +388,13 @@ export class ClipboardService {
              if (this.disposed) {
                  return;
              }
@@ -161,7 +161,7 @@ index 65bd4cb3..c00e4df1 100644
                  await this.remoteDesktopService.onClipboardChangedEmpty();
              }
          } catch (err) {
-@@ -339,15 +385,26 @@ export class ClipboardService {
+@@ -356,15 +402,26 @@ export class ClipboardService {
          }
      }
  
@@ -189,7 +189,7 @@ index 65bd4cb3..c00e4df1 100644
              return;
          }
          try {
-@@ -366,7 +423,7 @@ export class ClipboardService {
+@@ -383,7 +440,7 @@ export class ClipboardService {
      private async onMonitorClipboard(): Promise<void> {
          let stopped = false;
          try {
@@ -198,7 +198,7 @@ index 65bd4cb3..c00e4df1 100644
                  return;
              }
  
-@@ -435,12 +492,13 @@ export class ClipboardService {
+@@ -452,12 +509,13 @@ export class ClipboardService {
              }
  
              // Clipboard has changed, we need to acknowledge remote side about it (unless the session ended, monitoring
@@ -213,7 +213,7 @@ index 65bd4cb3..c00e4df1 100644
                  this.isFocused()
              ) {
                  this.lastClientClipboardItems = values;
-@@ -463,6 +521,7 @@ export class ClipboardService {
+@@ -480,6 +538,7 @@ export class ClipboardService {
  
                  if (!clipboardData.isEmpty()) {
                      this.lastSentClipboardData = clipboardData;
@@ -221,7 +221,7 @@ index 65bd4cb3..c00e4df1 100644
                      await this.remoteDesktopService.onClipboardChanged(clipboardData);
                  }
              }
-@@ -518,6 +577,9 @@ export class ClipboardService {
+@@ -573,6 +632,9 @@ export class ClipboardService {
      // Firefox specific function.
      // This callback is required to update client clipboard state when remote side has changed.
      private ffOnRemoteClipboardChanged(data: ClipboardData) {
@@ -231,7 +231,7 @@ index 65bd4cb3..c00e4df1 100644
          const value = this.ffRetrieveTextData(data);
          // Non-text clipboard data is ignored.
          if (value === '') return;
-@@ -566,6 +628,7 @@ export class ClipboardService {
+@@ -621,6 +683,7 @@ export class ClipboardService {
  
          if (!clipboardData.isEmpty()) {
              this.lastSentClipboardData = clipboardData;

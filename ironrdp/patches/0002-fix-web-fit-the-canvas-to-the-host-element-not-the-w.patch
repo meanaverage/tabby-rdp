@@ -1,8 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: meanaverage <18336095+meanaverage@users.noreply.github.com>
 Date: Fri, 25 Sep 2026 18:41:52 -0700
-Subject: [PATCH 02/17] fix(web): fit the canvas to the host element, not the
- window
+Subject: [PATCH] fix(web): fit the canvas to the host element, not the window
 
 The fit and real scalings measured the space available from the wrapper to
 the window's bottom-right corner, which assumes the component reaches the
@@ -20,18 +19,18 @@ the host has no size). The full scaling still uses the window.
  create mode 100644 web-client/iron-remote-desktop/src/lib/availableArea.ts
 
 diff --git a/web-client/iron-remote-desktop/src/iron-remote-desktop.svelte b/web-client/iron-remote-desktop/src/iron-remote-desktop.svelte
-index fda0e270..5ba68929 100644
+index e2614bd1..7b656506 100644
 --- a/web-client/iron-remote-desktop/src/iron-remote-desktop.svelte
 +++ b/web-client/iron-remote-desktop/src/iron-remote-desktop.svelte
-@@ -24,6 +24,7 @@
-     import { isComponentDestroyed } from './lib/stores/componentLifecycleStore';
-     import { runWhenFocusedQueue } from './lib/stores/runWhenFocusedStore';
+@@ -22,6 +22,7 @@
+     import { ScreenScale } from './enums/ScreenScale';
+     import type { RemoteDesktopModule } from './interfaces/RemoteDesktopModule';
      import { ClipboardService } from './services/clipboard.service';
 +    import { availableAreaCorner, windowCorner } from './lib/availableArea';
  
      let {
          scale,
-@@ -203,7 +204,7 @@
+@@ -208,7 +209,7 @@
      }
  
      function fitResize(realSizeLimit = false) {
@@ -40,7 +39,7 @@ index fda0e270..5ba68929 100644
          const wrapperBoundingBox = wrapper.getBoundingClientRect();
  
          const containerWidth = windowSize.x - wrapperBoundingBox.x;
-@@ -227,7 +228,7 @@
+@@ -232,7 +233,7 @@
      }
  
      function realResize() {
@@ -49,7 +48,7 @@ index fda0e270..5ba68929 100644
          const wrapperBoundingBox = wrapper.getBoundingClientRect();
  
          const containerWidth = windowSize.x - wrapperBoundingBox.x;
-@@ -285,13 +286,12 @@
+@@ -290,13 +291,12 @@
      }
  
      function getWindowSize() {

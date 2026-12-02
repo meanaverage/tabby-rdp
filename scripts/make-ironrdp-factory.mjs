@@ -1,7 +1,7 @@
 // Turn the standalone RDP bundle into a factory. Each call owns all of wasm-bindgen's glue (classes, heap tables,
 // finalizers and cached memory views), while the caller shares a compiled WebAssembly.Module. No runtime eval,
 // extra ESM URLs or imports per desktop. The public bundle and WASM stay unchanged.
-// `logSink`, when a function, is given each of the instance's log lines in place of the console (patch 56).
+// `logSink`, when a function, is given each of the instance's log lines in place of the console (patch 57).
 import { createRequire } from 'node:module'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'

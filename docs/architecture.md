@@ -360,8 +360,7 @@ Linux). That is, where Tabby's WebCodecs says it decodes H.264 (`VideoDecoder.is
 - **Windows** gets the graphics pipeline only with H.264. It streams H.264 only to EGFX 10 and later (to 8.1 it
   confirms the version without AVC420), and only for what it takes for video: areas of natural picture that keep
   changing for a few seconds. Text, windows and flat colors come with ClearCodec and RemoteFX Progressive, which keep
-  them sharp. (Windows' Progressive upgrade passes needed a fix in IronRDP's decoder, patch 10: without it, a Windows
-  session over the pipeline dropped as soon as a picture was refined.)
+  them sharp. The bundled decoder supports Windows' Progressive refinement passes. [IronRDP #2134](https://github.com/Devolutions/IronRDP/pull/2134)
 - **AVC444:** EGFX 10 and later imply AVC444 (a YUV420 main view plus a chroma view, one H.264 stream). The client
   decodes both views but shows only the main view, a complete 4:2:0 picture, so AVC444 comes out with 4:2:0 chroma;
   combining the views into 4:4:4 is not done. Windows' default (no AVC444 policy) sends AVC420 anyway.

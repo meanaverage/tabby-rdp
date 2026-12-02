@@ -4,6 +4,10 @@ native/*.h text eol=lf
 native/*.cmake text eol=lf
 native/*.json text eol=lf
 native/CMakeLists.txt text eol=lf
+native/patches/*.patch text eol=lf -whitespace
 scripts/build-freerdp*.mjs text eol=lf
 native/bin/** -text
 wasm/** -text
+
+# Keep patch context and the bytes recorded in vendor/SHA256SUMS.
+ironrdp/patches/*.patch text eol=lf -whitespace

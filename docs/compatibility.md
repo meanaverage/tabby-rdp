@@ -51,10 +51,10 @@ These focused checks do not establish clipboard, shared-folder, audio or microph
 
 ## FreeRDP client
 
-FreeRDP 3.33.1 is bundled as WebAssembly for macOS, Windows and Linux. It uses an Electron utility process and needs
-no platform-specific FreeRDP package. Hosted checks exercise the packaged runtime on Windows x64, Linux x64 and
-macOS; live Windows Server 2022 tests cover macOS ARM64 and Windows Server 2025 x64 clients, including text/file
-clipboard transfers and cache-setting reconnects. Live Linux file-transfer qualification remains pending.
+FreeRDP 3.34.1 is bundled as WebAssembly for macOS, Windows and Linux. It uses an Electron utility process and needs
+no platform-specific FreeRDP package. With FreeRDP 3.33.1, hosted checks exercised the packaged runtime on Windows
+x64, Linux x64 and macOS. Live Windows Server 2022 tests covered text and file clipboard transfers and cache-setting
+reconnects from macOS ARM64 and Windows Server 2025 x64. Live Linux file-transfer qualification remains pending.
 Windows SSPI and Kerberos are not provided by this build. See [capabilities and test coverage](../native/README.md).
 
 ## Limitations
