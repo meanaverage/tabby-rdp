@@ -8,7 +8,7 @@
 - Update the WebSocket transport library `ws` to 8.23.0, Angular to 22.3.0 and Playwright to 1.65.1.
 
 **Fixed**
-- Keep IronRDP clipboard updates available for manual saving when automatic clipboard access is denied, and resume automatic syncing when permission is granted. Permission changes after a desktop closes no longer restart its clipboard monitoring.
+- IronRDP keeps copying from the remote desktop when permission to read this computer's clipboard is denied. Granting read access resumes outgoing sync on the same connection. If an incoming clipboard write fails, choose **Copy from remote desktop** in the notification or the tab menu to retry the latest copy.
 
 ## 0.6.4
 

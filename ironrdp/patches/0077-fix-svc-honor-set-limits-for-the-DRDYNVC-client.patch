@@ -5,12 +5,12 @@ Subject: [PATCH] fix(svc): honor channel set limits for the DRDYNVC client
 
 ---
  crates/ironrdp-dvc/README.md                  |  2 +-
- crates/ironrdp-dvc/src/client.rs              | 18 ++++++---
- crates/ironrdp-dvc/tests/transport_limits.rs  | 38 +++++++++++++++++--
- crates/ironrdp-svc/src/lib.rs                 | 32 +++++++++-------
- crates/ironrdp-svc/tests/transport_limits.rs  | 32 +++++++++++++++-
- .../tests/dvc/server.rs                       | 12 +++++-
- 6 files changed, 109 insertions(+), 25 deletions(-)
+ crates/ironrdp-dvc/src/client.rs              | 18 ++++--
+ crates/ironrdp-dvc/tests/transport_limits.rs  | 59 ++++++++++++++++++-
+ crates/ironrdp-svc/src/lib.rs                 | 32 +++++-----
+ crates/ironrdp-svc/tests/transport_limits.rs  | 32 +++++++++-
+ .../tests/dvc/server.rs                       | 12 +++-
+ 6 files changed, 130 insertions(+), 25 deletions(-)
 
 diff --git a/crates/ironrdp-dvc/README.md b/crates/ironrdp-dvc/README.md
 index a75234ba..737de6ce 100644
@@ -25,7 +25,7 @@ index a75234ba..737de6ce 100644
  
  [IronRDP]: https://github.com/Devolutions/IronRDP
 diff --git a/crates/ironrdp-dvc/src/client.rs b/crates/ironrdp-dvc/src/client.rs
-index c7ffd601..0ceab33f 100644
+index 2d27b18b..ade211b9 100644
 --- a/crates/ironrdp-dvc/src/client.rs
 +++ b/crates/ironrdp-dvc/src/client.rs
 @@ -159,6 +159,7 @@ const MAX_CLIENT_CLOSED_CHANNELS: usize = 64;
@@ -76,7 +76,7 @@ index c7ffd601..0ceab33f 100644
                  "DRDYNVC carrier message exceeds configured maximum size"
              ));
 diff --git a/crates/ironrdp-dvc/tests/transport_limits.rs b/crates/ironrdp-dvc/tests/transport_limits.rs
-index 7e3d3c54..e4a70fb2 100644
+index 7e3d3c54..8c931c65 100644
 --- a/crates/ironrdp-dvc/tests/transport_limits.rs
 +++ b/crates/ironrdp-dvc/tests/transport_limits.rs
 @@ -6,7 +6,7 @@ use ironrdp_core::{DecodeError, DecodeErrorKind, encode_vec};
@@ -100,7 +100,7 @@ index 7e3d3c54..e4a70fb2 100644
      for limit in [0, 1, 6, usize::MAX] {
          let client = DrdynvcClient::new().with_max_transport_message_size(limit);
          assert_eq!(client.max_message_size(), Some(limit));
-@@ -98,6 +99,37 @@ fn transport_limit_getter_preserves_default_and_builder_values() {
+@@ -98,6 +99,58 @@ fn transport_limit_getter_preserves_default_and_builder_values() {
      assert_eq!(*messages.lock().expect("message lock"), [(7, vec![1, 2, 3, 4])]);
  }
  
@@ -133,6 +133,27 @@ index 7e3d3c54..e4a70fb2 100644
 +    let channel = set.get_by_type_mut::<DrdynvcClient>().unwrap();
 +    static_carrier(channel, 12).expect("explicit cap takes precedence");
 +    assert!(static_carrier(channel, 13).is_err());
++}
++
++#[test]
++fn unframed_client_inherits_the_static_set_limit() {
++    let (client, messages) = client(None, None);
++    let mut set = StaticChannelSet::new();
++    set.insert(client);
++    set.set_max_message_size(8);
++    let client = set
++        .get_by_type_mut::<DrdynvcClient>()
++        .unwrap()
++        .channel_processor_downcast_mut::<DrdynvcClient>()
++        .unwrap();
++
++    let carrier = |bytes| encode_vec(&DrdynvcDataPdu::Data(DataPdu::new(7, bytes))).unwrap();
++    let exact = carrier(vec![1; 6]);
++    let over = carrier(vec![2; 7]);
++    assert_eq!((exact.len(), over.len()), (8, 9));
++    client.process(&exact).expect("exact carrier limit");
++    assert_carrier_error(&client.process(&over).expect_err("exceeds inherited limit"));
++    assert_eq!(*messages.lock().expect("message lock"), [(7, vec![1; 6])]);
 +}
 +
  #[test]

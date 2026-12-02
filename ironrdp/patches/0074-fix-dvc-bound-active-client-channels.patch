@@ -5,11 +5,11 @@ Subject: [PATCH] fix(dvc): bound active client channels and their compression
  histories
 
 ---
- crates/ironrdp-dvc/src/client.rs | 30 ++++++++++++++++++++++++++++++
- 1 file changed, 30 insertions(+)
+ crates/ironrdp-dvc/src/client.rs | 31 +++++++++++++++++++++++++++++++
+ 1 file changed, 31 insertions(+)
 
 diff --git a/crates/ironrdp-dvc/src/client.rs b/crates/ironrdp-dvc/src/client.rs
-index 70662344..c7ffd601 100644
+index 70662344..2d27b18b 100644
 --- a/crates/ironrdp-dvc/src/client.rs
 +++ b/crates/ironrdp-dvc/src/client.rs
 @@ -146,6 +146,9 @@ impl DynamicVirtualChannel {
@@ -44,27 +44,28 @@ index 70662344..c7ffd601 100644
          let entry = self.listeners.get_mut(name)?;
          let dvc = match entry.listener.create(channel_id) {
              Some(processor) => DynamicVirtualChannel::from_boxed(processor),
-@@ -1034,6 +1045,25 @@ mod tests {
+@@ -1034,6 +1045,26 @@ mod tests {
          assert!(client.has_registered_dvc::<TestDvc>());
      }
  
 +    #[test]
 +    fn active_channel_slots_follow_replacement_and_close() {
 +        let mut channels = DynamicChannelSet::new();
-+        let name = "test".to_owned();
-+        channels.register_factory(name.clone(), || TestDvc);
-+        let limit = u32::try_from(MAX_ACTIVE_CHANNELS).unwrap();
-+        for id in 0..limit {
-+            assert!(channels.try_create_channel(&name, id).is_some());
++        let factory = "factory".to_owned();
++        let once = "test".to_owned();
++        channels.register_factory(factory.clone(), || TestDvc);
++        channels.register_once(TestDvc);
++        for id in 0..64 {
++            assert!(channels.try_create_channel(&factory, id).is_some());
 +        }
-+        assert!(channels.try_create_channel(&name, limit).is_none());
-+        assert!(channels.attach_established_channel(limit, Box::new(TestDvc)).is_err());
-+        assert!(channels.try_create_channel(&name, 0).is_some());
++        assert!(channels.try_create_channel(&once, 64).is_none());
++        assert!(channels.attach_established_channel(64, Box::new(TestDvc)).is_err());
++        assert!(channels.try_create_channel(&factory, 0).is_some());
 +        assert!(channels.remove_by_channel_id(0));
-+        channels.attach_established_channel(limit, Box::new(TestDvc)).unwrap();
-+        assert!(channels.try_create_channel(&name, 0).is_none());
-+        assert!(channels.remove_by_channel_id(limit));
-+        assert!(channels.try_create_channel(&name, 0).is_some());
++        assert!(channels.try_create_channel(&once, 64).is_some());
++        assert!(channels.try_create_channel(&factory, 0).is_none());
++        assert!(channels.remove_by_channel_id(64));
++        channels.attach_established_channel(0, Box::new(TestDvc)).unwrap();
 +    }
 +
      #[test]

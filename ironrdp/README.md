@@ -55,8 +55,7 @@ for measurements, checks and remaining live tests.
 
 Patch 69 carries the host clipboard-pause API from [tabby-rdp #155](https://github.com/meanaverage/tabby-rdp/pull/155), renumbered after the upstream corrections. It pauses text and pictures in both directions during view only; file permissions are enforced by the host. Patch 70 also rechecks the pause after asynchronous clipboard reads, so an in-flight manual send cannot cross a view-only transition.
 
-Patch 75 keeps the clipboard permission listener and polling timer with the session that started them. A connected
-session switches between automatic writes and manual saves as read permission changes.
+Patch 75 keeps clipboard polling, permission changes and deferred writes with their connection. A denied read pauses outgoing polling until permission is granted. If an automatic incoming write fails, the latest remote copy remains available through the component's manual clipboard API.
 
 Static channels default to 64 MiB per message. Clipboard permits 256 MiB, and audio and DRDYNVC permit 1 MiB.
 Patch 77 lets a configured static-channel set override the DRDYNVC default while preserving explicit processor

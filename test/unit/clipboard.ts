@@ -180,12 +180,16 @@ test('a component that can\'t pause its clipboard can\'t keep it out of view onl
 const browser = {
     local: 'copied here',
     reads: 0,
+    permission: Object.assign(new EventTarget(), { state: 'granted' }),
+    writeDenied: false,
     writes: [] as Record<string, Blob>[],
     /** While set, a read of the clipboard waits for this (the browser can take its time). */
     gate: null as Promise<void> | null,
     reset () {
         this.local = 'copied here'
         this.reads = 0
+        this.permission = Object.assign(new EventTarget(), { state: 'granted' })
+        this.writeDenied = false
         this.writes = []
         this.gate = null
     },
@@ -208,12 +212,16 @@ const component = (() => {
         clipboard: {
             read: async () => {
                 browser.reads++
+                if (browser.permission.state === 'denied') { throw new DOMException('Read denied', 'NotAllowedError') }
                 await browser.gate
                 return [{ types: ['text/plain'], getType: async () => new Blob([browser.local]) }]
             },
-            write: async (items: { record: Record<string, Blob> }[]) => { browser.writes.push(items[0].record) },
+            write: async (items: { record: Record<string, Blob> }[]) => {
+                if (browser.writeDenied) { throw new DOMException('Write denied', 'NotAllowedError') }
+                browser.writes.push(items[0].record)
+            },
         },
-        permissions: { query: async () => ({ state: 'granted' }) },
+        permissions: { query: async () => browser.permission },
     }
     const host = {}
     const document = { hasFocus: () => true, activeElement: host }
@@ -271,7 +279,12 @@ async function connect (mode: string) {
     const ui = new component.PublicAPI(service, clipboard).getExposedFunctions()
     const provider: any = { getBuilderExtensions: () => ['files'], setSession () { }, dispose () { } }
     let sending = mode === 'both'
-    const set = setUpClipboard(ui, provider, mode, () => sending)
+    let receiving = mode !== 'off'
+    const notices: { text: string, actions: { label: string, run: () => Promise<void> }[] }[] = []
+    const set = setUpClipboard(ui, provider, mode, () => sending, {
+        receiving: () => receiving,
+        toast: (text: string, actions = []) => notices.push({ text, actions }),
+    })
     await ui.connect({ proxyAddress: 'ws://127.0.0.1:1', destination: 'desktop:3389', serverDomain: '', password: 'p', authToken: 't',
         username: 'u', extensions: [], desktopSize: { width: 1024, height: 768 } })
     return {
@@ -279,6 +292,8 @@ async function connect (mode: string) {
         /** The component's API, as the plugin gets it. */
         ui,
         builder,
+        notices,
+        stopReceiving: () => { receiving = false },
         callbacks,
         provider,
         /** The component's clipboard code itself: what the component calls when it gets the focus back. */
@@ -310,6 +325,50 @@ test('the component, both ways: the channel is there, this computer\'s clipboard
         c.remoteCopies('copied there')
         await sleep(20)
         assert.equal(await browser.writes[0]?.['text/plain']?.text(), 'copied there')
+    } finally {
+        c.close()
+    }
+})
+
+test('a denied read still allows remote writes and a denied write offers the Tabby copy action', async () => {
+    const c = await connect('both')
+    try {
+        browser.permission.state = 'denied'
+        await sleep(250)
+        assert.equal(browser.reads, 1)
+        c.remoteCopies('arrived automatically')
+        await sleep(20)
+        assert.equal(await browser.writes[0]?.['text/plain']?.text(), 'arrived automatically')
+        assert.equal(c.set.pendingCopy(), undefined)
+        browser.writeDenied = true
+        c.remoteCopies('retry this exact copy')
+        await sleep(20)
+        const action = c.notices.at(-1)?.actions[0]
+        assert.equal(action?.label, 'Copy from remote desktop')
+        await action!.run()
+        assert.ok(c.set.pendingCopy(), 'retry remains available in the menu after a denied click')
+        browser.writeDenied = false
+        await c.set.pendingCopy()()
+        assert.equal(await browser.writes[1]?.['text/plain']?.text(), 'retry this exact copy')
+        assert.equal(c.set.pendingCopy(), undefined)
+    } finally {
+        c.close()
+    }
+})
+
+test('a pending Tabby copy action rechecks receiving policy when clicked', async () => {
+    const c = await connect('fromRemote')
+    try {
+        browser.writeDenied = true
+        c.remoteCopies('held by the component')
+        await sleep(20)
+        const copy = c.set.pendingCopy()
+        assert.ok(copy)
+        c.stopReceiving()
+        browser.writeDenied = false
+        await copy()
+        assert.equal(browser.writes.length, 0)
+        assert.equal(c.set.pendingCopy(), undefined)
     } finally {
         c.close()
     }

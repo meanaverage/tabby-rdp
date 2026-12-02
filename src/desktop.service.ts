@@ -398,6 +398,7 @@ export class DesktopSession {
     clipboardCap: ClipboardMode = 'both'
     /** Stops the sending of this computer's clipboard on this connection. */
     stopSending: (() => void) | null = null
+    pendingClipboardCopy?: () => (() => Promise<void>) | undefined
     /** The shared folders as drives on the remote (see drives.ts), when there were any at connect. */
     drives: SharedDrives | null = null
     /** Decodes H.264 for the graphics pipeline (IronRDP's WebCodecsH264Decoder), when this connection uses it. */
@@ -731,6 +732,7 @@ export class DesktopSession {
         clean(() => this.host.replaceChildren(...picture ? [picture] : []))
         this.ui = null
         this.stopSending = null
+        this.pendingClipboardCopy = undefined
         clean(() => this.audio?.close())
         this.audio = null
         clean(() => this.h264?.close())
@@ -1213,6 +1215,10 @@ export class RemoteDesktopService {
     canSendFiles (pane: DesktopPane): boolean {
         const session = this.sessions.get(pane)
         return session?.state === 'connected' && !!session.files
+    }
+
+    pendingClipboardCopy (pane: DesktopPane): (() => Promise<void>) | undefined {
+        return this.sessions.get(pane)?.pendingClipboardCopy?.()
     }
 
     /** Whether the pane's desktop is connected (and so can take files). */
@@ -4550,7 +4556,14 @@ export class RemoteDesktopService {
             // What it reads for the remote waits for room in the connection (see ServerFlow).
             session.files = new FileTransfer(rdp, session.overlay, m => session.log.push(m), () => this.clipboardWaysOf(session), session.proxy ?? undefined,
                 () => session.viewOnly)
-            const clipboard = setUpClipboard(session.ui, session.files.provider, this.settingsFor(session).clipboard, () => this.clipboardWaysOf(session).toRemote)
+            const ui = session.ui
+            const files = session.files
+            const clipboard = setUpClipboard(ui, files.provider, this.settingsFor(session).clipboard,
+                () => this.clipboardWaysOf(session).toRemote, {
+                    receiving: () => alive() && session.ui === ui && !session.viewOnly && this.clipboardWaysOf(session).fromRemote,
+                    toast: (text, actions, hideAfter) => files.toast(text, actions, hideAfter),
+                })
+            session.pendingClipboardCopy = clipboard.pendingCopy
             session.clipboard = clipboard.mode
             session.stopSending = clipboard.stopSending
             // A desktop in view only connects with its clipboard paused.
