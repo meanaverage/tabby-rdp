@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: meanaverage <aaronhritz@gmail.com>
+Date: Wed, 2 Dec 2026 00:17:09 -0800
+Subject: [PATCH] fix(dvc): bound active client channels and their compression
+ histories
+
+---
+ crates/ironrdp-dvc/src/client.rs | 30 ++++++++++++++++++++++++++++++
+ 1 file changed, 30 insertions(+)
+
+diff --git a/crates/ironrdp-dvc/src/client.rs b/crates/ironrdp-dvc/src/client.rs
+index 70662344..c7ffd601 100644
+--- a/crates/ironrdp-dvc/src/client.rs
++++ b/crates/ironrdp-dvc/src/client.rs
+@@ -146,6 +146,9 @@ impl DynamicVirtualChannel {
+     }
+ }
+ 
++/// Bounds per-channel processors and the 8 KiB RDP8-Lite histories retained between compressed messages.
++const MAX_ACTIVE_CHANNELS: usize = 64;
++
+ /// Recent channels the client closed or declined, remembered to tolerate data the server sent before it saw
+ /// the close or the decline.
+ const MAX_CLIENT_CLOSED_CHANNELS: usize = 64;
+@@ -877,6 +880,10 @@ impl DynamicChannelSet {
+             return Err(pdu_other_err!("dynamic channel ID is already attached"));
+         }
+ 
++        if self.active_channels.len() >= MAX_ACTIVE_CHANNELS {
++            return Err(pdu_other_err!("too many active dynamic channels"));
++        }
++
+         let mut channel = DynamicVirtualChannel::from_boxed(channel);
+         let _messages = channel.start(channel_id)?;
+         self.max_pending_size = self
+@@ -891,6 +898,10 @@ impl DynamicChannelSet {
+         name: &DynamicChannelName,
+         channel_id: DynamicChannelId,
+     ) -> Option<&mut DynamicVirtualChannel> {
++        // Replacing an active ID uses its existing slot. Refuse new IDs before consuming a one-shot listener.
++        if self.active_channels.len() >= MAX_ACTIVE_CHANNELS && !self.active_channels.contains_key(&channel_id) {
++            return None;
++        }
+         let entry = self.listeners.get_mut(name)?;
+         let dvc = match entry.listener.create(channel_id) {
+             Some(processor) => DynamicVirtualChannel::from_boxed(processor),
+@@ -1034,6 +1045,25 @@ mod tests {
+         assert!(client.has_registered_dvc::<TestDvc>());
+     }
+ 
++    #[test]
++    fn active_channel_slots_follow_replacement_and_close() {
++        let mut channels = DynamicChannelSet::new();
++        let name = "test".to_owned();
++        channels.register_factory(name.clone(), || TestDvc);
++        let limit = u32::try_from(MAX_ACTIVE_CHANNELS).unwrap();
++        for id in 0..limit {
++            assert!(channels.try_create_channel(&name, id).is_some());
++        }
++        assert!(channels.try_create_channel(&name, limit).is_none());
++        assert!(channels.attach_established_channel(limit, Box::new(TestDvc)).is_err());
++        assert!(channels.try_create_channel(&name, 0).is_some());
++        assert!(channels.remove_by_channel_id(0));
++        channels.attach_established_channel(limit, Box::new(TestDvc)).unwrap();
++        assert!(channels.try_create_channel(&name, 0).is_none());
++        assert!(channels.remove_by_channel_id(limit));
++        assert!(channels.try_create_channel(&name, 0).is_some());
++    }
++
+     #[test]
+     fn consumed_typed_listener_is_not_registered() {
+         let mut channels = DynamicChannelSet::new();

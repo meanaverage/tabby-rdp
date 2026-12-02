@@ -1,0 +1,331 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: meanaverage <aaronhritz@gmail.com>
+Date: Wed, 2 Dec 2026 00:17:09 -0800
+Subject: [PATCH] fix(web): keep clipboard permission changes within the active
+ session
+
+---
+ .../src/services/clipboard.service.ts         | 44 +++++++++----
+ .../src/services/clipboardLifecycle.test.ts   | 61 ++++++++++++++++++-
+ .../src/services/clipboardMonitoring.test.ts  | 28 +++++++++
+ .../src/services/clipboardPause.test.ts       | 16 +++++
+ .../src/services/remote-desktop.service.ts    |  2 +-
+ 5 files changed, 135 insertions(+), 16 deletions(-)
+
+diff --git a/web-client/iron-remote-desktop/src/services/clipboard.service.ts b/web-client/iron-remote-desktop/src/services/clipboard.service.ts
+index 32b43951..ba1433a0 100644
+--- a/web-client/iron-remote-desktop/src/services/clipboard.service.ts
++++ b/web-client/iron-remote-desktop/src/services/clipboard.service.ts
+@@ -33,6 +33,7 @@ export class ClipboardService {
+     // and one being destroyed must not stop the others.
+     private disposed: boolean = false;
+     private monitoringActive: boolean = false;
++    private monitoringGeneration = 0;
+     private monitorTimer?: ReturnType<typeof setTimeout>;
+     // Aborting it removes the listener that restarts monitoring once the `clipboard-read` permission is granted.
+     private resumeOnGrant?: AbortController;
+@@ -103,6 +104,7 @@ export class ClipboardService {
+      * Stops the monitoring loop and drops the clipboard write waiting for focus, until the next session starts.
+      */
+     stopMonitoring(): void {
++        this.monitoringGeneration++;
+         this.monitoringActive = false;
+         this.resumeOnGrant?.abort();
+         this.resumeOnGrant = undefined;
+@@ -217,11 +219,15 @@ export class ClipboardService {
+ 
+         if (this.ClipboardApiSupported === ClipboardApiSupported.Full) {
+             if (this.remoteDesktopService.autoClipboard) {
+-                this.remoteDesktopService.setOnRemoteClipboardChanged(this.onRemoteClipboardChangedAutoMode.bind(this));
+-
+-                // Start the clipboard monitoring loop after session has been started
+-                this.remoteDesktopService.sessionStartedObservable.subscribe((_) => {
+-                    this.monitoringActive = !this.disposed;
++                const automatic = this.onRemoteClipboardChangedAutoMode.bind(this);
++                this.remoteDesktopService.setOnRemoteClipboardChanged(automatic);
++
++                this.remoteDesktopService.sessionStartedObservable.subscribe(() => {
++                    if (this.disposed) return;
++                    // A reconnect can start before the previous session's run() settles.
++                    if (this.monitoringActive) this.stopMonitoring();
++                    this.remoteDesktopService.setOnRemoteClipboardChanged(automatic);
++                    this.monitoringActive = true;
+                     this.scheduleOnMonitorClipboardUpdate();
+                 });
+             } else {
+@@ -441,11 +447,16 @@ export class ClipboardService {
+         }
+     }
+ 
++    private isCurrentMonitor(generation: number): boolean {
++        return !this.disposed && this.monitoringActive && generation === this.monitoringGeneration;
++    }
++
+     // Called periodically to monitor clipboard changes
+     private async onMonitorClipboard(): Promise<void> {
++        const generation = this.monitoringGeneration;
+         let stopped = false;
+         try {
+-            if (this.disposed || !this.monitoringActive || this.monitoringSuppressed || this.paused) {
++            if (!this.isCurrentMonitor(generation) || this.monitoringSuppressed || this.paused) {
+                 return;
+             }
+ 
+@@ -495,6 +506,9 @@ export class ClipboardService {
+                           return a.length === b.length && a.every((v, i) => v === b[i]);
+                       };
+ 
++                if (!this.isCurrentMonitor(generation)) {
++                    return;
++                }
+                 const previousValue = this.lastClientClipboardItems[kind];
+ 
+                 if (!is_equal(previousValue, value)) {
+@@ -517,8 +531,7 @@ export class ClipboardService {
+             // was suppressed or paused, or another session took the focus while reading it).
+             if (
+                 !sameValue &&
+-                !this.disposed &&
+-                this.monitoringActive &&
++                this.isCurrentMonitor(generation) &&
+                 !this.monitoringSuppressed &&
+                 !this.paused &&
+                 this.isFocused()
+@@ -548,21 +561,26 @@ export class ClipboardService {
+                 }
+             }
+         } catch (err) {
++            if (!this.isCurrentMonitor(generation)) {
++                return;
++            }
+             // Chromium checks the focus again once the permission check completes, and rejects with
+             // "Document is not focused." if it was lost meanwhile. With the page unfocused or the permission granted,
+             // the failure is transient: keep monitoring and report it like any other error below.
+             if (err instanceof DOMException && err.name === 'NotAllowedError' && document.hasFocus()) {
+                 const permission = await this.queryClipboardReadPermission();
+ 
++                if (!this.isCurrentMonitor(generation)) {
++                    return;
++                }
+                 if (permission?.state !== 'granted') {
+                     // Reads need a permission or user activation this loop doesn't have: stop until it's granted.
+-                    // The remote clipboard callback only takes effect on the next connection.
+                     console.warn(`Clipboard monitoring disabled: ${err.message}`);
+                     this.remoteDesktopService.setOnRemoteClipboardChanged(
+                         this.onRemoteClipboardChangedManualMode.bind(this),
+                     );
+                     if (permission != null) {
+-                        this.resumeMonitoringOnceGranted(permission);
++                        this.resumeMonitoringOnceGranted(permission, generation);
+                     }
+                     stopped = true;
+                     return;
+@@ -580,7 +598,7 @@ export class ClipboardService {
+                 this.lastClipboardMonitorLoopError = err;
+             }
+         } finally {
+-            if (!stopped) {
++            if (!stopped && this.isCurrentMonitor(generation)) {
+                 this.scheduleOnMonitorClipboardUpdate();
+             }
+         }
+@@ -596,14 +614,14 @@ export class ClipboardService {
+     }
+ 
+     // Restarts monitoring when the user grants the permission (e.g. in the site settings), without a page reload.
+-    private resumeMonitoringOnceGranted(permission: PermissionStatus) {
++    private resumeMonitoringOnceGranted(permission: PermissionStatus, generation: number) {
+         this.resumeOnGrant?.abort();
+         const resumeOnGrant = new AbortController();
+         this.resumeOnGrant = resumeOnGrant;
+         permission.addEventListener(
+             'change',
+             () => {
+-                if (permission.state !== 'granted') {
++                if (!this.isCurrentMonitor(generation) || permission.state !== 'granted') {
+                     return;
+                 }
+                 resumeOnGrant.abort();
+diff --git a/web-client/iron-remote-desktop/src/services/clipboardLifecycle.test.ts b/web-client/iron-remote-desktop/src/services/clipboardLifecycle.test.ts
+index 415221eb..c06d0874 100644
+--- a/web-client/iron-remote-desktop/src/services/clipboardLifecycle.test.ts
++++ b/web-client/iron-remote-desktop/src/services/clipboardLifecycle.test.ts
+@@ -133,7 +133,8 @@ describe('clipboard lifecycle', () => {
+         clipboard.dispose();
+     });
+ 
+-    it('stops monitoring when the session ends on its own', async () => {
++    async function connectClipboard() {
++        let remoteCopy!: (data: ClipboardData) => void;
+         let endSession!: () => void;
+         const session = {
+             desktopSize: () => ({ width: 800, height: 600 }),
+@@ -151,7 +152,13 @@ describe('clipboard lifecycle', () => {
+             SessionBuilder: class {
+                 constructor() {
+                     const builder: object = new Proxy(this, {
+-                        get: (_target, name: string) => (name === 'connect' ? async () => session : () => builder),
++                        get: (_target, name: string) => {
++                            if (name === 'connect') return async () => session;
++                            if (name === 'remoteClipboardChangedCallback') {
++                                return (callback: typeof remoteCopy) => { remoteCopy = callback; return builder; };
++                            }
++                            return () => builder;
++                        },
+                     });
+                     return builder;
+                 }
+@@ -173,7 +180,11 @@ describe('clipboard lifecycle', () => {
+             .withAuthToken('token')
+             .build();
+         const running = (await service.connect(config)).run();
++        return { service, clipboard, remoteCopy, endSession, running };
++    }
+ 
++    it('stops monitoring when the session ends on its own', async () => {
++        const { clipboard, endSession, running } = await connectClipboard();
+         reads.mockClear();
+         await vi.advanceTimersByTimeAsync(300);
+         expect(reads).toHaveBeenCalled();
+@@ -186,6 +197,52 @@ describe('clipboard lifecycle', () => {
+         clipboard.dispose();
+     });
+ 
++    it('uses the current clipboard mode for copies from the connected session', async () => {
++        const permission = Object.assign(new EventTarget(), { state: 'prompt' });
++        vi.stubGlobal('navigator', { ...navigator, permissions: { query: async () => permission } });
++        vi.spyOn(console, 'warn').mockImplementation(() => {});
++        const { remoteCopy, clipboard, endSession, running } = await connectClipboard();
++        remoteCopy(textData('automatic'));
++        await tick();
++        expect(written).toEqual(['automatic']);
++
++        reads.mockRejectedValueOnce(new DOMException('Read permission denied.', 'NotAllowedError'));
++        await vi.advanceTimersByTimeAsync(100);
++        remoteCopy(textData('manual'));
++        await tick();
++        expect(written).toEqual(['automatic']);
++        await clipboard.saveRemoteClipboardData();
++        expect(written).toEqual(['automatic', 'manual']);
++
++        permission.state = 'granted';
++        permission.dispatchEvent(new Event('change'));
++        remoteCopy(textData('automatic again'));
++        await tick();
++        expect(written).toEqual(['automatic', 'manual', 'automatic again']);
++        endSession();
++        await running;
++        clipboard.dispose();
++    });
++
++    it('starts a new session in automatic mode when permission was granted between connections', async () => {
++        const permission = Object.assign(new EventTarget(), { state: 'prompt' });
++        vi.stubGlobal('navigator', { ...navigator, permissions: { query: async () => permission } });
++        vi.spyOn(console, 'warn').mockImplementation(() => {});
++        const { service, clipboard, endSession, running } = await connectClipboard();
++        reads.mockRejectedValueOnce(new DOMException('Read permission denied.', 'NotAllowedError'));
++        await vi.advanceTimersByTimeAsync(100);
++        endSession();
++        await running;
++        permission.state = 'granted';
++        permission.dispatchEvent(new Event('change'));
++
++        service.sessionStartedObservable.publish(null);
++        remoteCopies(service, 'from the new session');
++        await tick();
++        expect(written).toEqual(['from the new session']);
++        clipboard.dispose();
++    });
++
+     it('writes only the latest remote clipboard once the window has the focus again', async () => {
+         const { service, clipboard } = await started();
+ 
+diff --git a/web-client/iron-remote-desktop/src/services/clipboardMonitoring.test.ts b/web-client/iron-remote-desktop/src/services/clipboardMonitoring.test.ts
+index a581c9f9..a92a1666 100644
+--- a/web-client/iron-remote-desktop/src/services/clipboardMonitoring.test.ts
++++ b/web-client/iron-remote-desktop/src/services/clipboardMonitoring.test.ts
+@@ -131,6 +131,34 @@ describe('clipboard monitoring after NotAllowedError', () => {
+         expect(reads).toHaveBeenCalledTimes(1);
+     });
+ 
++    it.each(['dispose', 'restart'])('ignores a permission lookup that finishes after %s', async (action) => {
++        const { service, clipboard } = await started();
++        const denied = new FakePermissionStatus('denied');
++        const listen = vi.spyOn(denied, 'addEventListener');
++        let resolvePermission!: (value: FakePermissionStatus) => void;
++        query.mockImplementationOnce(() => new Promise((resolve) => { resolvePermission = resolve; }));
++        reads.mockRejectedValueOnce(notAllowed('Read permission denied.'));
++        await vi.advanceTimersByTimeAsync(100);
++        expect(query).toHaveBeenCalledTimes(2);
++
++        if (action === 'dispose') {
++            clipboard.dispose();
++        } else {
++            service.sessionEndedObservable.publish(null);
++            service.sessionStartedObservable.publish(null);
++        }
++        const setCallback = vi.spyOn(service, 'setOnRemoteClipboardChanged');
++        // Resolve halfway to the next poll. A stale finally must not postpone the new session's timer.
++        await vi.advanceTimersByTimeAsync(50);
++        resolvePermission(denied);
++        await vi.advanceTimersByTimeAsync(50);
++        expect(listen).not.toHaveBeenCalled();
++        denied.change('granted');
++        expect(setCallback).not.toHaveBeenCalled();
++        expect(reads).toHaveBeenCalledTimes(action === 'dispose' ? 1 : 2);
++        clipboard.dispose();
++    });
++
+     it('stops monitoring when the browser cannot tell the permission', async () => {
+         await started();
+         query.mockRejectedValue(new TypeError("'clipboard-read' is not a valid PermissionName"));
+diff --git a/web-client/iron-remote-desktop/src/services/clipboardPause.test.ts b/web-client/iron-remote-desktop/src/services/clipboardPause.test.ts
+index a5ab2daa..db9b7a2a 100644
+--- a/web-client/iron-remote-desktop/src/services/clipboardPause.test.ts
++++ b/web-client/iron-remote-desktop/src/services/clipboardPause.test.ts
+@@ -259,11 +259,13 @@ describe('paused clipboard', () => {
+         expect(sent).toEqual(['secret']);
+         clipboard.dispose();
+     });
++
+     it('does not send a clipboard read that finishes after pausing', async () => {
+         const { clipboard } = await started();
+         let finish!: (value: unknown) => void;
+         reads.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+         const sending = clipboard.sendClipboardData();
++        expect(reads).toHaveBeenCalledTimes(1);
+         const rejected = expect(sending).rejects.toMatchObject({ backtrace: expect.any(Function) });
+         await clipboard.setPaused(true);
+         finish([{ types: ['text/plain'], getType: async () => ({ text: async () => 'secret' }) }]);
+@@ -272,4 +274,18 @@ describe('paused clipboard', () => {
+         clipboard.dispose();
+     });
+ 
++    it('does not send a text-only clipboard read that finishes after pausing', async () => {
++        let finish!: (value: string) => void;
++        const readText = vi.fn(() => new Promise<string>((resolve) => { finish = resolve; }));
++        vi.stubGlobal('navigator', { ...navigator, clipboard: { readText } });
++        const { clipboard } = await started();
++        const sending = clipboard.sendClipboardData();
++        expect(readText).toHaveBeenCalledTimes(1);
++        const rejected = expect(sending).rejects.toMatchObject({ backtrace: expect.any(Function) });
++        await clipboard.setPaused(true);
++        finish('copied before the pause');
++        await rejected;
++        expect(sent).toEqual([]);
++        clipboard.dispose();
++    });
+ });
+diff --git a/web-client/iron-remote-desktop/src/services/remote-desktop.service.ts b/web-client/iron-remote-desktop/src/services/remote-desktop.service.ts
+index a2d98477..463f2807 100644
+--- a/web-client/iron-remote-desktop/src/services/remote-desktop.service.ts
++++ b/web-client/iron-remote-desktop/src/services/remote-desktop.service.ts
+@@ -196,7 +196,7 @@ export class RemoteDesktopService {
+         });
+ 
+         if (this.onRemoteClipboardChanged != null && this.enableClipboard) {
+-            sessionBuilder.remoteClipboardChangedCallback(this.onRemoteClipboardChanged);
++            sessionBuilder.remoteClipboardChangedCallback((data) => this.onRemoteClipboardChanged?.(data));
+         }
+         if (this.onForceClipboardUpdate != null && this.enableClipboard) {
+             sessionBuilder.forceClipboardUpdateCallback(this.onForceClipboardUpdate);

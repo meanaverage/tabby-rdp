@@ -5,7 +5,7 @@
  * (mode 600 in a 700 folder; on Windows, the roaming profile's own permissions).
  *
  * What is written is washed first (see `washed`): IronRDP's licensing and security PDUs print their keying material
- * as its length only (its patch 56), and anything that still looks like a key, a token or a blob of bytes is replaced
+ * as its length only (upstream IronRDP #2344), and anything that still looks like a key, a token or a blob of bytes is replaced
  * with its length here too, so a trace a user hands over carries the shape of the exchange and not its secrets.
  */
 import * as fs from 'fs'

@@ -55,7 +55,17 @@ for measurements, checks and remaining live tests.
 
 Patch 69 carries the host clipboard-pause API from [tabby-rdp #155](https://github.com/meanaverage/tabby-rdp/pull/155), renumbered after the upstream corrections. It pauses text and pictures in both directions during view only; file permissions are enforced by the host. Patch 70 also rechecks the pause after asynchronous clipboard reads, so an in-flight manual send cannot cross a view-only transition.
 
-Static channels default to 64 MiB per message; clipboard permits 256 MiB and audio/DRDYNVC permit 1 MiB. Dynamic channels default to 64 MiB, with graphics permitting 256 MiB and display/audio-input control permitting 1 MiB. All incomplete dynamic messages together may reserve at most the largest limit of a channel opened in that session. Exceeding a channel or reassembly limit returns a protocol error and ends the session.
+Patch 75 keeps the clipboard permission listener and polling timer with the session that started them. A connected
+session switches between automatic writes and manual saves as read permission changes.
+
+Static channels default to 64 MiB per message. Clipboard permits 256 MiB, and audio and DRDYNVC permit 1 MiB.
+Patch 77 lets a configured static-channel set override the DRDYNVC default while preserving explicit processor
+limits. Dynamic channels default to 64 MiB, with graphics permitting 256 MiB and display/audio-input control
+permitting 1 MiB. All incomplete dynamic messages together may reserve at most the largest limit of a channel
+opened in that session. Exceeding a client message or reassembly limit returns a protocol error and ends the session.
+
+Patch 74 caps the client at 64 active dynamic channels, bounding their retained RDP8-Lite histories to 512 KiB.
+The client declines a new channel when every slot is occupied. Closing a channel frees its slot.
 
 Security patch **25 — require nonce-bound CredSSP version 5 or later** rejects legacy server TSRequests before
 NTLM AUTHENTICATE or public-key binding is generated, addressing CVE-2018-0886. There is no legacy override.
@@ -79,6 +89,8 @@ The release security follow-up also applies patches 31–42 and 52:
 | 38–41 | Bound ClearCodec working memory and paint work | Fallible image allocation, in-place channel conversion, incremental residual/RLEX/subcodec decoding, row-sized NSCodec buffers, and a cumulative paint budget. |
 | 42 | Keep oversized surfaces out of client state | Reject unsupported dimensions before recording them or decoding their content. |
 | 52 | Tighten Progressive history and allocation failures | A 512 MiB retained-history budget; fallible pointer and tile-grid buffers with allocation-failure tests. |
+
+Patch 76 releases the native H.264 decoder state and AVC444 frame reservation when an oversized replacement retires a surface.
 
 These limits reject or skip graphics that exceed the client's supported resource budget.
 The Progressive history budget supports one 8K or four 4K displays; larger combinations can exceed it.
