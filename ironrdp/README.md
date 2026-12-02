@@ -56,7 +56,7 @@ for measurements, checks and remaining live tests.
 Patch 69 carries the host clipboard-pause API from [tabby-rdp #155](https://github.com/meanaverage/tabby-rdp/pull/155), renumbered after the upstream corrections. It pauses text and pictures in both directions during view only; file permissions are enforced by the host. Patch 70 also rechecks the pause after asynchronous clipboard reads, so an in-flight manual send cannot cross a view-only transition.
 
 Patch 75 keeps clipboard polling, permission changes and deferred writes with their connection. A denied read pauses outgoing polling until permission is granted. If an automatic incoming write fails, the latest remote copy remains available through the component's manual clipboard API.
-Patch 78 serializes user retries and automatic writes. While a write is pending, only the newest automatic copy waits for focus. The clipboard monitor skips local changes made by these writes.
+Patches 78 and 80 serialize user retries and automatic writes across panes in the same document. Each pane keeps its newest pending copy until it has focus and the previous write settles. Each monitor recognizes completed remote writes, including ones from a pane that closed or reconnected. A private web clipboard format identifies writes even when Chromium rewrites HTML or re-encodes PNG. It contains a random value per write and is excluded from clipboard data sent to RDP. Browsers without this format compare the standard clipboard contents.
 Patch 79 releases the WebAssembly session immediately if a connection attempt returns after it has been replaced or closed.
 
 Static channels default to 64 MiB per message. Clipboard permits 256 MiB, and audio and DRDYNVC permit 1 MiB.

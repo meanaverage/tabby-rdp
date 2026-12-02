@@ -1,0 +1,603 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: meanaverage <aaronhritz@gmail.com>
+Date: Wed, 2 Dec 2026 05:06:02 -0800
+Subject: [PATCH] fix(web): coordinate remote clipboard writes across panes and
+ reconnects
+
+Keep the OS write slot and the last successful write with the document. Flush the focused pane after a write. A private web clipboard format identifies converted HTML and PNG without sending the marker to RDP.
+---
+ .../src/services/clipboard.service.ts         | 145 ++++++-----
+ .../src/services/clipboardLifecycle.test.ts   | 233 ++++++++++++++++--
+ 2 files changed, 304 insertions(+), 74 deletions(-)
+
+diff --git a/web-client/iron-remote-desktop/src/services/clipboard.service.ts b/web-client/iron-remote-desktop/src/services/clipboard.service.ts
+index 8cd4be7d..4d697741 100644
+--- a/web-client/iron-remote-desktop/src/services/clipboard.service.ts
++++ b/web-client/iron-remote-desktop/src/services/clipboard.service.ts
+@@ -5,6 +5,29 @@ import { ClipboardApiSupported } from '../enums/ClipboardApiSupported';
+ import { IronErrorKind } from '../interfaces/Error';
+ 
+ const CLIPBOARD_MONITORING_INTERVAL_MS = 100;
++const MARKER_MIME = 'application/x-ironrdp-remote-clipboard';
++const MARKER_FORMAT = 'web ' + MARKER_MIME;
++
++type ClipboardContents = Record<string, string | Uint8Array>;
++
++// All components in a document write to the same OS clipboard, including a component whose session has ended.
++interface DocumentClipboard {
++    writing: boolean;
++    lastWritten: { contents: ClipboardContents; marker?: string };
++    markerRefused: boolean;
++    pending: Map<ClipboardService, ClipboardData>;
++}
++
++const documentClipboards = new WeakMap<Document, DocumentClipboard>();
++
++function clipboardForDocument(doc: Document): DocumentClipboard {
++    let clipboard = documentClipboards.get(doc);
++    if (!clipboard) {
++        clipboard = { writing: false, lastWritten: { contents: {} }, markerRefused: false, pending: new Map() };
++        documentClipboards.set(doc, clipboard);
++    }
++    return clipboard;
++}
+ 
+ // Helper function to conveniently throw an `IronError`.
+ function throwIronError(message: string): never {
+@@ -20,8 +43,8 @@ export class ClipboardService {
+ 
+     private ClipboardApiSupported: ClipboardApiSupported = ClipboardApiSupported.None;
+ 
+-    private lastClientClipboardItems: Record<string, string | Uint8Array> = {};
+-    private lastReceivedClipboardData: Record<string, string | Uint8Array> = {};
++    private readonly shared = clipboardForDocument(document);
++    private lastClientClipboardItems: ClipboardContents = {};
+     private lastSentClipboardData: ClipboardData | null = null;
+     private clipboardDataToSave: ClipboardData | string | null = null;
+     private lastClipboardMonitorLoopError: Error | null = null;
+@@ -29,8 +52,7 @@ export class ClipboardService {
+     // Used to prevent the monitoring loop from clobbering an active file upload's
+     // FormatList with a text/image clipboard update.
+     private monitoringSuppressed: boolean = false;
+-    // The monitoring loop and the clipboard write waiting for focus belong to this component: a page can hold several,
+-    // and one being destroyed must not stop the others.
++    // Each component owns its monitoring lifecycle. Disposing it leaves other panes' monitors and pending copies alone.
+     private disposed: boolean = false;
+     private monitoringActive: boolean = false;
+     private monitoringGeneration = 0;
+@@ -39,9 +61,6 @@ export class ClipboardService {
+     private monitorTimer?: ReturnType<typeof setTimeout>;
+     // Aborting it removes the listener that restarts monitoring once the `clipboard-read` permission is granted.
+     private resumeOnGrant?: AbortController;
+-    // One OS write at a time, including manual retries. Keep only the newest automatic copy waiting for it or focus.
+-    private writing = false;
+-    private pendingAutomaticCopy: ClipboardData | null = null;
+     // While paused (see setPaused), the clipboard goes neither way.
+     private paused: boolean = false;
+     // Whether the latest clipboard announced to the server is the one this side sent, as far as this side knows: the
+@@ -113,7 +132,6 @@ export class ClipboardService {
+         this.monitorTimer = undefined;
+         this.clearRemoteCopy();
+         this.lastClientClipboardItems = {};
+-        this.lastReceivedClipboardData = {};
+         this.lastSentClipboardData = null;
+         this.lastClipboardMonitorLoopError = null;
+         this.offeredLatest = false;
+@@ -122,7 +140,7 @@ export class ClipboardService {
+ 
+     private clearRemoteCopy() {
+         this.remoteCopyRevision++;
+-        this.pendingAutomaticCopy = null;
++        this.shared.pending.delete(this);
+         this.clipboardDataToSave = null;
+     }
+ 
+@@ -236,7 +254,7 @@ export class ClipboardService {
+         if (data === null) {
+             throwIronError('The server did not send the clipboard data.');
+         }
+-        if (this.writing) {
++        if (this.shared.writing) {
+             throwIronError('A clipboard write is in progress.');
+         }
+ 
+@@ -249,27 +267,57 @@ export class ClipboardService {
+     }
+ 
+     private async writeRemoteCopy(data: ClipboardData | string): Promise<void> {
+-        const generation = this.monitoringGeneration;
+         const revision = this.remoteCopyRevision;
+-        this.writing = true;
++        this.shared.writing = true;
+         try {
++            const contents: ClipboardContents = {};
++            let marker: string | undefined;
+             if (typeof data === 'string') {
++                contents['text/plain'] = data;
+                 await navigator.clipboard.writeText(data);
+             } else {
+-                const item = new ClipboardItem(this.clipboardDataToRecord(data));
+-                await navigator.clipboard.write([item]);
+-                // The polling loop can see this copy even when a newer remote copy is already waiting.
+-                if (generation === this.monitoringGeneration) {
+-                    this.lastReceivedClipboardData = this.clipboardDataToClipboardItemsRecord(data);
++                const blobs: Record<string, Blob> = {};
++                for (const item of data.items()) {
++                    const mime = item.mimeType();
++                    const value = item.value();
++                    contents[mime] = value;
++                    blobs[mime] = new Blob([value], { type: mime });
+                 }
++                marker = await this.writeClipboardItem(blobs);
+             }
++            // Every pane can observe the successful write, even if its source reconnected or was disposed.
++            this.shared.lastWritten = { contents, marker };
+             if (revision === this.remoteCopyRevision) {
+                 this.clipboardDataToSave = null;
+             }
+         } finally {
+-            this.writing = false;
+-            this.flushFocused();
++            this.shared.writing = false;
++            for (const pane of this.shared.pending.keys()) {
++                pane.flushFocused();
++            }
++        }
++    }
++
++    private async writeClipboardItem(blobs: Record<string, Blob>): Promise<string | undefined> {
++        // Chromium rewrites HTML and re-encodes PNG. A private web format survives with the standard formats.
++        const withMarker = !this.shared.markerRefused && Object.keys(blobs).length > 0 &&
++            typeof crypto.randomUUID === 'function' && ClipboardItem.supports?.(MARKER_FORMAT);
++        if (withMarker) {
++            const marker = crypto.randomUUID();
++            try {
++                const item = new ClipboardItem({ ...blobs, [MARKER_FORMAT]: new Blob([marker], { type: MARKER_MIME }) });
++                await navigator.clipboard.write([item]);
++                return marker;
++            } catch (err) {
++                // A denied write still needs a click. Retry without the optional format only on a format error.
++                const formatRefused = err instanceof TypeError || (err instanceof DOMException &&
++                    (err.name === 'NotSupportedError' || err.name === 'DataError' || err.message.includes(MARKER_MIME)));
++                if (!formatRefused) throw err;
++                if (err.message.includes(MARKER_MIME)) this.shared.markerRefused = true;
++            }
+         }
++        await navigator.clipboard.write([new ClipboardItem(blobs)]);
++        if (withMarker) this.shared.markerRefused = true;
+     }
+ 
+     // Sends local clipboard's content to the server.
+@@ -303,6 +351,7 @@ export class ClipboardService {
+         const clipboardData = new this.module.ClipboardData();
+ 
+         for (const kind of item.types) {
++            if (kind === MARKER_FORMAT) continue;
+             // Get blob
+             const blobIsString = kind.startsWith('text/');
+             const blob = await item.getType(kind);
+@@ -345,10 +394,10 @@ export class ClipboardService {
+ 
+     /** Write the latest automatic copy once its session has the focus and the previous write has settled. */
+     flushFocused(): void {
+-        const data = this.pendingAutomaticCopy;
+-        if (!data || this.writing || this.paused || this.disposed || !this.isFocused()) return;
++        const data = this.shared.pending.get(this);
++        if (!data || this.shared.writing || this.paused || this.disposed || !this.isFocused()) return;
+         // Pausing or ending the session clears the pending copy, including across a resume or reconnect.
+-        this.pendingAutomaticCopy = null;
++        this.shared.pending.delete(this);
+         const revision = this.remoteCopyRevision;
+         void this.writeRemoteCopy(data).catch(() => {
+             if (revision === this.remoteCopyRevision) {
+@@ -358,30 +407,6 @@ export class ClipboardService {
+         });
+     }
+ 
+-    // This function is required to convert `ClipboardData` to an object that can be used
+-    // with `ClipboardItem` API.
+-    private clipboardDataToRecord(data: ClipboardData): Record<string, Blob> {
+-        const result = {} as Record<string, Blob>;
+-
+-        for (const item of data.items()) {
+-            const mime = item.mimeType();
+-            result[mime] = new Blob([item.value()], { type: mime });
+-        }
+-
+-        return result;
+-    }
+-
+-    private clipboardDataToClipboardItemsRecord(data: ClipboardData): Record<string, string | Uint8Array> {
+-        const result = {} as Record<string, string | Uint8Array>;
+-
+-        for (const item of data.items()) {
+-            const mime = item.mimeType();
+-            result[mime] = item.value();
+-        }
+-
+-        return result;
+-    }
+-
+     // This callback is required to send initial clipboard state if available.
+     private async onForceClipboardUpdate() {
+         try {
+@@ -423,7 +448,7 @@ export class ClipboardService {
+     // This callback is required to update client clipboard state when remote side has changed.
+     private onRemoteClipboardChangedAutoMode(data: ClipboardData) {
+         if (this.serverCopied()) return;
+-        this.pendingAutomaticCopy = data;
++        this.shared.pending.set(this, data);
+         queueMicrotask(() => this.flushFocused());
+     }
+ 
+@@ -434,10 +459,10 @@ export class ClipboardService {
+     // Called periodically to monitor clipboard changes
+     private async onMonitorClipboard(): Promise<void> {
+         const generation = this.monitoringGeneration;
+-        const received = this.lastReceivedClipboardData;
++        const lastWritten = this.shared.lastWritten;
+         let stopped = false;
+         try {
+-            if (!this.isCurrentMonitor(generation) || this.monitoringSuppressed || this.paused || this.writing) {
++            if (!this.isCurrentMonitor(generation) || this.monitoringSuppressed || this.paused || this.shared.writing) {
+                 return;
+             }
+ 
+@@ -460,6 +485,17 @@ export class ClipboardService {
+                 return;
+             }
+ 
++            // Match this exact write even if the browser changed the standard representations.
++            if (lastWritten.marker && item.types.includes(MARKER_FORMAT)) {
++                const marker = await item.getType(MARKER_FORMAT);
++                if (marker.size === lastWritten.marker.length && (await marker.text()) === lastWritten.marker) {
++                    if (this.isCurrentMonitor(generation) && lastWritten === this.shared.lastWritten) {
++                        this.lastClientClipboardItems = {};
++                    }
++                    return;
++                }
++            }
++
+             const values: Record<string, string | Uint8Array> = {};
+             let sameValue = true;
+ 
+@@ -469,6 +505,7 @@ export class ClipboardService {
+             // For monitoring loop approach we also can't drop this logic, as it will result in
+             // very frequent network activity.
+             for (const kind of item.types) {
++                if (kind === MARKER_FORMAT) continue;
+                 // Get blob
+                 const blobIsString = kind.startsWith('text/');
+ 
+@@ -488,17 +525,15 @@ export class ClipboardService {
+                       };
+ 
+                 // A browser write can commit while a read is awaiting a blob. Poll again for a fresh snapshot.
+-                if (!this.isCurrentMonitor(generation) || this.writing || received !== this.lastReceivedClipboardData) {
++                if (!this.isCurrentMonitor(generation) || this.shared.writing || lastWritten !== this.shared.lastWritten) {
+                     return;
+                 }
+                 const previousValue = this.lastClientClipboardItems[kind];
+ 
+                 if (!is_equal(previousValue, value)) {
+-                    // When the local clipboard updates, we need to compare it with the last data received from the server.
+-                    // If it's identical, the clipboard was updated with the server's data, so we shouldn't send this data
+-                    // to the server.
+-                    if (is_equal(this.lastReceivedClipboardData[kind], value)) {
+-                        this.lastClientClipboardItems[kind] = this.lastReceivedClipboardData[kind];
++                    // Remote data written by any pane must stay out of this session's outgoing clipboard.
++                    if (is_equal(lastWritten.contents[kind], value)) {
++                        this.lastClientClipboardItems[kind] = lastWritten.contents[kind];
+                     }
+                     // One of mime types has changed, we need to update the clipboard cache
+                     else {
+diff --git a/web-client/iron-remote-desktop/src/services/clipboardLifecycle.test.ts b/web-client/iron-remote-desktop/src/services/clipboardLifecycle.test.ts
+index bdfc5efc..d4bf3fa2 100644
+--- a/web-client/iron-remote-desktop/src/services/clipboardLifecycle.test.ts
++++ b/web-client/iron-remote-desktop/src/services/clipboardLifecycle.test.ts
+@@ -1,3 +1,4 @@
++import { Blob as ReadableBlob } from 'node:buffer';
+ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+ import { RemoteDesktopService } from './remote-desktop.service';
+ import { ClipboardService } from './clipboard.service';
+@@ -44,9 +45,9 @@ async function started(host?: HTMLElement, autoClipboard = true): Promise<{ serv
+ }
+ 
+ // What the service hands a clipboard update from the server to (the auto-mode callback ClipboardService installed).
+-function remoteCopies(service: RemoteDesktopService, text: string) {
++function remoteCopies(service: RemoteDesktopService, copy: string | ClipboardData) {
+     (service as unknown as { onRemoteClipboardChanged: (data: ClipboardData) => void }).onRemoteClipboardChanged(
+-        textData(text),
++        typeof copy === 'string' ? textData(copy) : copy,
+     );
+ }
+ 
+@@ -56,37 +57,51 @@ const tick = () => vi.advanceTimersByTimeAsync(1);
+ describe('clipboard lifecycle', () => {
+     let focused: boolean;
+     let written: string[];
++    let localItems: ClipboardItem[];
+     let reads: ReturnType<typeof vi.fn>;
+ 
++    function localCopy(text: string) {
++        localItems = [new ClipboardItem({ 'text/plain': new Blob([text], { type: 'text/plain' }) })];
++    }
++
+     beforeEach(() => {
+         vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+         focused = true;
+         written = [];
+-        reads = vi.fn(async () => []);
++        localItems = [];
++        reads = vi.fn(async () => localItems);
+         vi.spyOn(document, 'hasFocus').mockImplementation(() => focused);
+         vi.stubGlobal('isSecureContext', true);
+-        // jsdom's Blob can't be read back; the service only wraps the text in one.
+-        vi.stubGlobal(
+-            'Blob',
+-            class {
+-                constructor(readonly parts: string[]) {}
+-            },
+-        );
++        // Use readable blobs so the monitor sees exactly the formats handed to the browser's last successful write.
++        vi.stubGlobal('Blob', ReadableBlob);
+         vi.stubGlobal(
+             'ClipboardItem',
+             class {
+-                constructor(readonly items: Record<string, { parts: string[] }>) {}
++                static supports = vi.fn(() => false);
++                readonly types: string[];
++                constructor(private blobs: Record<string, Blob>) {
++                    this.types = Object.keys(blobs);
++                }
++                async getType(type: string) {
++                    return this.blobs[type];
++                }
+             },
+         );
+         vi.stubGlobal('navigator', {
+             ...navigator,
+             clipboard: {
+                 read: reads,
+-                write: vi.fn(async ([item]: [{ items: Record<string, { parts: string[] }> }]) => {
+-                    written.push(item.items['text/plain'].parts[0]);
++                write: vi.fn(async (items: ClipboardItem[]) => {
++                    localItems = items;
++                    if (items[0].types.includes('text/plain')) {
++                        written.push(await (await items[0].getType('text/plain')).text());
++                    }
+                 }),
+                 readText: vi.fn(),
+-                writeText: vi.fn(),
++                writeText: vi.fn(async (text: string) => {
++                    localCopy(text);
++                    written.push(text);
++                }),
+             },
+             permissions: { query: vi.fn(async () => ({ state: 'granted' })) },
+         });
+@@ -154,10 +169,6 @@ describe('clipboard lifecycle', () => {
+     it('does not echo a successful retry over a newer remote copy whose automatic write fails', async () => {
+         const { service, clipboard } = await started();
+         const sent = vi.spyOn(service, 'onClipboardChanged').mockResolvedValue();
+-        reads.mockImplementation(async () => {
+-            const text = written.at(-1);
+-            return text ? [{ types: ['text/plain'], getType: async () => ({ text: async () => text }) }] : [];
+-        });
+         const write = vi.mocked(navigator.clipboard.write);
+         write.mockRejectedValueOnce(new Error('Needs a click'));
+         remoteCopies(service, 'older');
+@@ -205,6 +216,159 @@ describe('clipboard lifecycle', () => {
+         clipboard.dispose();
+     });
+ 
++    it('discards a stale clipboard read that returns after a remote write has settled', async () => {
++        const { service, clipboard } = await started();
++        const sent = vi.spyOn(service, 'onClipboardChanged').mockResolvedValue();
++        const read = gate();
++        reads.mockImplementationOnce(async () => {
++            await read.wait;
++            return [{ types: ['text/plain'], getType: async () => ({ text: async () => 'old local snapshot' }) }];
++        });
++        await vi.advanceTimersByTimeAsync(100);
++        expect(reads).toHaveBeenCalledOnce();
++        remoteCopies(service, 'current clipboard');
++        await tick();
++        expect(written).toEqual(['current clipboard']);
++        read.release();
++        await vi.advanceTimersByTimeAsync(100);
++        expect(reads).toHaveBeenCalledTimes(2);
++        expect(sent).not.toHaveBeenCalled();
++
++        localCopy('copied locally');
++        await vi.advanceTimersByTimeAsync(100);
++        expect(sent).toHaveBeenCalledOnce();
++        clipboard.dispose();
++    });
++
++    it('finishes a slow write before writing the newest copy in the newly focused pane', async () => {
++        const first = sessionElement();
++        const second = sessionElement();
++        const a = await started(first);
++        const b = await started(second);
++        const sent = vi.spyOn(b.service, 'onClipboardChanged').mockResolvedValue();
++        first.focus();
++        const release = holdNextWrite();
++        remoteCopies(a.service, 'from A');
++        await tick();
++        second.focus();
++        remoteCopies(b.service, 'superseded in B');
++        await tick();
++        remoteCopies(b.service, 'latest in B');
++        await vi.advanceTimersByTimeAsync(200);
++        expect(navigator.clipboard.write).toHaveBeenCalledOnce();
++        expect(reads).not.toHaveBeenCalled();
++        release();
++        await tick(); // B flushes as soon as A finishes, before the next poll or focus event.
++        expect(written).toEqual(['from A', 'latest in B']);
++        await vi.advanceTimersByTimeAsync(100);
++        expect(reads).toHaveBeenCalledOnce();
++        expect(sent).not.toHaveBeenCalled();
++        a.clipboard.dispose();
++        b.clipboard.dispose();
++    });
++
++    it.each(['full', 'text-only'])('keeps a %s remote write out of other panes after its writer is disposed', async (api) => {
++        const browser = navigator;
++        if (api === 'text-only') {
++            const { readText, writeText } = browser.clipboard;
++            vi.stubGlobal('navigator', { ...browser, clipboard: { readText, writeText } });
++        }
++        const a = await started(undefined, false);
++        const html = '<p>from the closed pane</p>';
++        remoteCopies(a.service, {
++            items: () => [
++                { mimeType: () => 'text/html', value: () => html },
++                { mimeType: () => 'image/png', value: () => new Uint8Array([12, 34]) },
++            ],
++        } as ClipboardData);
++        const saving = a.clipboard.saveRemoteClipboardData();
++        a.clipboard.dispose();
++        await saving;
++
++        vi.stubGlobal('navigator', browser);
++        const b = await started();
++        const sent = vi.spyOn(b.service, 'onClipboardChanged').mockResolvedValue();
++        await vi.advanceTimersByTimeAsync(100);
++        expect(localItems[0].types).toEqual(api === 'full' ? ['text/html', 'image/png'] : ['text/plain']);
++        expect(reads).toHaveBeenCalledOnce();
++        expect(sent).not.toHaveBeenCalled();
++        localCopy('copied after the pane closed');
++        await vi.advanceTimersByTimeAsync(100);
++        expect(sent).toHaveBeenCalledOnce();
++        b.clipboard.dispose();
++    });
++
++    const markerFormat = 'web application/x-ironrdp-remote-clipboard';
++
++    it('recognizes a remote write after PNG and HTML conversion and excludes its marker from RDP', async () => {
++        vi.mocked(ClipboardItem.supports).mockReturnValue(true);
++        const writer = await started(undefined, false);
++        const copy = {
++            items: () => [
++                { mimeType: () => 'text/html', value: () => '<b>remote</b>' },
++                { mimeType: () => 'image/png', value: () => new Uint8Array([3, 4]) },
++            ],
++        } as ClipboardData;
++        const save = async () => {
++            remoteCopies(writer.service, copy);
++            await writer.clipboard.saveRemoteClipboardData();
++            return localItems[0].getType(markerFormat);
++        };
++        const previousMarker = await save();
++        const marker = await save();
++        expect(await marker.text()).not.toBe(await previousMarker.text());
++        writer.clipboard.dispose();
++
++        // Chromium can return different standard bytes for the same OS clipboard entry.
++        const converted = {
++            'text/html': new Blob(['<b style="font-weight: bold;">remote</b>']),
++            'image/png': new Blob([new Uint8Array([5, 6, 7])]),
++        };
++        localItems = [new ClipboardItem({ ...converted, [markerFormat]: marker })];
++        const reader = await started();
++        const sent = vi.spyOn(reader.service, 'onClipboardChanged').mockResolvedValue();
++        const binary = vi.spyOn(module.ClipboardData.prototype, 'addBinary');
++        await vi.advanceTimersByTimeAsync(100);
++        expect(reads).toHaveBeenCalledOnce();
++        expect(sent).not.toHaveBeenCalled();
++        // An explicit user send includes the ordinary formats, even for a remote copy.
++        await reader.clipboard.sendClipboardData();
++        expect(binary.mock.calls.map(([kind]) => kind)).toEqual(['image/png']);
++        expect(sent).toHaveBeenCalledOnce();
++
++        // A different local entry carrying an older marker is still a local change.
++        localItems = [new ClipboardItem({ ...converted, [markerFormat]: previousMarker })];
++        await vi.advanceTimersByTimeAsync(100);
++        expect(binary.mock.calls.map(([kind]) => kind)).toEqual(['image/png', 'image/png']);
++        expect(sent).toHaveBeenCalledTimes(2);
++        reader.clipboard.dispose();
++    });
++
++    it('retries an unsupported custom format with ordinary data and preserves a denied write for a click', async () => {
++        // The browser's refusal is remembered for this document.
++        vi.stubGlobal('document', document.implementation.createHTMLDocument());
++        vi.mocked(ClipboardItem.supports).mockReturnValue(true);
++        const { service, clipboard } = await started(undefined, false);
++        const write = vi.mocked(navigator.clipboard.write);
++        remoteCopies(service, 'retry as a normal clipboard item');
++        write.mockRejectedValueOnce(new DOMException('Permission denied', 'NotAllowedError'));
++        await expect(clipboard.saveRemoteClipboardData()).rejects.toMatchObject({ backtrace: expect.any(Function) });
++        expect(write).toHaveBeenCalledOnce();
++        expect(clipboard.hasRemoteClipboardData()).toBe(true);
++
++        write.mockRejectedValueOnce(new DOMException(markerFormat + ' is unsupported', 'NotAllowedError'));
++        await clipboard.saveRemoteClipboardData();
++        expect(write.mock.calls.map(([items]) => items[0].types)).toEqual([
++            ['text/plain', markerFormat], ['text/plain', markerFormat], ['text/plain'],
++        ]);
++        expect(written).toEqual(['retry as a normal clipboard item']);
++        expect(clipboard.hasRemoteClipboardData()).toBe(false);
++        remoteCopies(service, 'next copy');
++        await clipboard.saveRemoteClipboardData();
++        expect(write.mock.calls[3][0][0].types).toEqual(['text/plain']);
++        clipboard.dispose();
++    });
++
+     it('commits slow and newer remote writes in order and waits for focus before writing only the latest copy', async () => {
+         const { service, clipboard } = await started();
+         const release = holdNextWrite();
+@@ -257,14 +421,20 @@ describe('clipboard lifecycle', () => {
+                 await held.wait;
+                 written.push(text);
+             });
+-            vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText } });
++            vi.stubGlobal('navigator', { ...navigator, clipboard: { readText: vi.fn(), writeText } });
+         } else {
+             holdNextWrite(held);
+         }
+         const { service, clipboard } = await started(undefined, false);
+         remoteCopies(service, 'older');
++        const write = api === 'full' ? navigator.clipboard.write : navigator.clipboard.writeText;
+         const saving = clipboard.saveRemoteClipboardData();
++        expect(write).toHaveBeenCalledOnce(); // Still inside the click.
+         remoteCopies(service, 'newer');
++        const busy = clipboard.saveRemoteClipboardData().catch((err) => err.backtrace());
++        await expect(busy).resolves.toBe('A clipboard write is in progress.');
++        expect(write).toHaveBeenCalledOnce();
++        expect(clipboard.hasRemoteClipboardData()).toBe(true);
+         held.release();
+         await saving;
+         expect(clipboard.hasRemoteClipboardData()).toBe(true);
+@@ -401,6 +571,31 @@ describe('clipboard lifecycle', () => {
+         first.clipboard.dispose();
+     });
+ 
++    it('keeps a late successful write out of the replacement connection when its own write fails', async () => {
++        const first = await connectClipboard();
++        const release = holdNextWrite();
++        first.remoteCopy(textData('from the previous server'));
++        await tick();
++        const next = await first.reconnect();
++        const sent = vi.spyOn(first.service, 'onClipboardChanged').mockResolvedValue();
++        const write = vi.mocked(navigator.clipboard.write);
++        write.mockRejectedValueOnce(new Error('Needs a click'));
++        next.remoteCopy(textData('from the replacement server'));
++        await tick();
++        expect(write).toHaveBeenCalledOnce();
++        release();
++        await vi.advanceTimersByTimeAsync(200);
++        expect(write).toHaveBeenCalledTimes(2);
++        expect(written).toEqual(['from the previous server']);
++        expect(reads).toHaveBeenCalled();
++        expect(sent).not.toHaveBeenCalled();
++        expect(first.clipboard.hasRemoteClipboardData()).toBe(true);
++        await first.clipboard.saveRemoteClipboardData();
++        expect(written).toEqual(['from the previous server', 'from the replacement server']);
++        expect(first.clipboard.hasRemoteClipboardData()).toBe(false);
++        first.clipboard.dispose();
++    });
++
+     it('isolates overlapping connections, pending permission queries and late run completions', async () => {
+         const first = await connectClipboard();
+         const denied = Object.assign(new EventTarget(), { state: 'denied' });

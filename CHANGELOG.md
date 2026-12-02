@@ -8,7 +8,7 @@
 - Update the WebSocket transport library `ws` to 8.23.0, Angular to 22.3.0 and Playwright to 1.65.1.
 
 **Fixed**
-- IronRDP keeps copying from the remote desktop when permission to read this computer's clipboard is denied. Granting read access resumes outgoing sync on the same connection. If an incoming clipboard write fails, choose **Copy from remote desktop** in the notification or the tab menu to retry the latest copy. Retrying preserves the order of incoming copies and keeps any **Save to Downloads** offer available.
+- IronRDP keeps copying from the remote desktop when permission to read this computer's clipboard is denied. Granting read access resumes outgoing sync on the same connection. If an incoming clipboard write fails, choose **Copy from remote desktop** in the notification or the tab menu to retry the latest copy. Retrying keeps any **Save to Downloads** offer available. Switching panes or reconnecting during a pending write preserves copy order and prevents a remote copy from being sent to the next desktop.
 
 ## 0.6.4
 
