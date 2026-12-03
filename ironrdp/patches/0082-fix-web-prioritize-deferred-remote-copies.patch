@@ -1,0 +1,114 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: meanaverage <aaronhritz@gmail.com>
+Date: Wed, 2 Dec 2026 16:28:23 -0800
+Subject: [PATCH] fix(web): prioritize deferred remote copies over unchanged
+ local data
+
+---
+ .../src/services/clipboard.service.ts         |  2 +
+ .../src/services/clipboardLifecycle.test.ts   | 79 +++++++++++++++++++
+ 2 files changed, 81 insertions(+)
+
+diff --git a/web-client/iron-remote-desktop/src/services/clipboard.service.ts b/web-client/iron-remote-desktop/src/services/clipboard.service.ts
+index 3c4514a..02cf10f 100644
+--- a/web-client/iron-remote-desktop/src/services/clipboard.service.ts
++++ b/web-client/iron-remote-desktop/src/services/clipboard.service.ts
+@@ -636,6 +636,8 @@ export class ClipboardService {
+                 this.lastSentObserved = null;
+                 return;
+             }
++            // A queued remote copy still wins over the local contents it is replacing. A fresh local copy can go out.
++            if (unchanged && this.shared.pending.get(this)?.expected === this.shared.observed) return;
+             if (this.lastSentObserved === this.shared.observed) return;
+             this.lastSentObserved = this.shared.observed;
+ 
+diff --git a/web-client/iron-remote-desktop/src/services/clipboardLifecycle.test.ts b/web-client/iron-remote-desktop/src/services/clipboardLifecycle.test.ts
+index 52e5fe1..756a8ef 100644
+--- a/web-client/iron-remote-desktop/src/services/clipboardLifecycle.test.ts
++++ b/web-client/iron-remote-desktop/src/services/clipboardLifecycle.test.ts
+@@ -244,6 +244,85 @@ describe('clipboard lifecycle', () => {
+         clipboard.dispose();
+     });
+ 
++    it.each(['unchanged', 'newer'])('preserves clipboard ordering during a held check with %s local text', async (local) => {
++        const first = sessionElement();
++        const second = sessionElement();
++        const a = await started(first);
++        const b = await started(second);
++        const sent = vi.spyOn(b.service, 'onClipboardChanged').mockResolvedValue();
++        first.focus();
++        localCopy('initial local text');
++        await vi.advanceTimersByTimeAsync(100);
++        remoteCopies(b.service, 'remote copy');
++        await tick();
++        second.focus();
++        const release = holdNextRead();
++        const flush = b.clipboard.flushFocused();
++        expect(reads).toHaveBeenCalledTimes(2);
++        if (local === 'newer') localCopy('newer local text');
++        await vi.advanceTimersByTimeAsync(100);
++        expect(reads).toHaveBeenCalledTimes(3);
++        expect(sent).toHaveBeenCalledTimes(local === 'newer' ? 1 : 0);
++
++        release();
++        await flush;
++        expect(written).toEqual(local === 'newer' ? [] : ['remote copy']);
++        expect(b.clipboard.hasRemoteClipboardData()).toBe(local === 'newer');
++        a.clipboard.dispose();
++        b.clipboard.dispose();
++    });
++
++    it('discards a held poll after a failed manual save in another pane', async () => {
++        const first = sessionElement();
++        const a = await started(first);
++        const b = await started(sessionElement(), false);
++        const sent = vi.spyOn(a.service, 'onClipboardChanged').mockResolvedValue();
++        first.focus();
++        localCopy('old local snapshot');
++        const release = holdNextRead();
++        await vi.advanceTimersByTimeAsync(100);
++        expect(reads).toHaveBeenCalledOnce();
++
++        remoteCopies(b.service, 'copy from B');
++        vi.mocked(navigator.clipboard.write).mockRejectedValueOnce(new DOMException('Write denied', 'NotAllowedError'));
++        await expect(b.clipboard.saveRemoteClipboardData()).rejects.toBeDefined();
++        expect(navigator.clipboard.write).toHaveBeenCalledOnce();
++        expect(written).toEqual([]);
++        expect(b.clipboard.hasRemoteClipboardData()).toBe(true);
++
++        localCopy('newer local snapshot');
++        release();
++        await tick();
++        expect(sent).not.toHaveBeenCalled();
++        await vi.advanceTimersByTimeAsync(100);
++        expect(reads).toHaveBeenCalledTimes(2);
++        expect(sent).toHaveBeenCalledOnce();
++        a.clipboard.dispose();
++        b.clipboard.dispose();
++    });
++
++    it('keeps manual saves from different panes serialized on the document clipboard', async () => {
++        const a = await started(sessionElement(), false);
++        const b = await started(sessionElement(), false);
++        remoteCopies(a.service, 'from A');
++        remoteCopies(b.service, 'from B');
++
++        const release = holdNextWrite();
++        const saving = a.clipboard.saveRemoteClipboardData();
++        expect(navigator.clipboard.write).toHaveBeenCalledOnce();
++        const busy = b.clipboard.saveRemoteClipboardData().catch((err) => err.backtrace());
++        await expect(busy).resolves.toBe('A clipboard write is in progress.');
++        expect(navigator.clipboard.write).toHaveBeenCalledOnce();
++        expect(b.clipboard.hasRemoteClipboardData()).toBe(true);
++
++        release();
++        await saving;
++        await b.clipboard.saveRemoteClipboardData();
++        expect(written).toEqual(['from A', 'from B']);
++        a.clipboard.dispose();
++        b.clipboard.dispose();
++    });
++
+     it('finishes a slow write before writing the newest copy in the newly focused pane', async () => {
+         const first = sessionElement();
+         const second = sessionElement();

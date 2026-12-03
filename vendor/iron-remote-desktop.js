@@ -3993,6 +3993,7 @@ class Is {
   }
   // Called periodically to monitor clipboard changes
   async onMonitorClipboard() {
+    var _a2;
     const e = this.monitoringGeneration, i = this.shared.writeRevision, r = this.shared.observed, n = this.remoteCopyRevision;
     let s = false;
     try {
@@ -4005,7 +4006,7 @@ class Is {
         this.lastSentObserved = null;
         return;
       }
-      if (this.lastSentObserved === this.shared.observed) return;
+      if (h && ((_a2 = this.shared.pending.get(this)) == null ? void 0 : _a2.expected) === this.shared.observed || this.lastSentObserved === this.shared.observed) return;
       this.lastSentObserved = this.shared.observed;
       const c = new this.module.ClipboardData();
       for (const [p, f] of Object.entries(a.contents))
