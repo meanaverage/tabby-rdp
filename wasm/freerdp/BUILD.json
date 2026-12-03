@@ -1,8 +1,8 @@
 {
   "freerdp": {
-    "version": "3.33.1",
-    "url": "https://codeload.github.com/FreeRDP/FreeRDP/tar.gz/refs/tags/3.33.1",
-    "sha256": "6b6da1e7217f924b033da6896e70eb4c4a447c3900d03c0d10179062f0a7d495"
+    "version": "3.34.1",
+    "url": "https://codeload.github.com/FreeRDP/FreeRDP/tar.gz/refs/tags/3.34.1",
+    "sha256": "05a471d343984f5d0d0d6f7b568976100b63eb2b3ae23b9ff377f01a779e75be"
   },
   "toolchain": {
     "emscripten": "6.0.12",
@@ -24,7 +24,8 @@
     "native/options.cmake": "d9398d2ce305abcc69f0f9faa9146ffbda2dc714324cec2a5c85edbcc43957da",
     "native/CMakeLists.txt": "c6fe4154dc92ad32b54d178451505d23f6d5c98ca5dffda17579f17ec7d55aeb",
     "native/wasm-source.json": "ffa07ddd5aeb704c7979214aa8bfe78597ee9b659f6029a7680282ea1b2eb78a",
-    "scripts/build-freerdp-wasm.mjs": "516b4ea06466f04a95f0b120d8c7fe32d6b302cdc67adb867da1851cb5c146b1"
+    "scripts/build-freerdp-wasm.mjs": "28a7bf95ad32a88c0f43f73380f88d86f4d7d0c4758282227d21d25959fe5c4a",
+    "native/patches/3.34.1-guard-rail-ipc.patch": "692f1a50c1326b8561ef84d33a49e068bce9b6aa18a517194b3a574f8b6e12cd"
   },
   "files": [
     {
@@ -53,11 +54,11 @@
     },
     {
       "path": "tabby-freerdp.js",
-      "sha256": "3c4475e0972e32f6a88c298ab510a5cbba63d7c9707f71c79bbe9a1b53857670"
+      "sha256": "e97a65023f8d8cf98181c14d680b20f1ccc950c039a3031e2f6e33727015b197"
     },
     {
       "path": "tabby-freerdp.wasm",
-      "sha256": "b0184dcc0b5b2fa3ee57ae881c1fcc6f21bd25920c5db34de9004c855bc1af14"
+      "sha256": "5dfde6944404d9ea2773f82c96a5fea1b47851d3dfd977f4fed6c46e09f7d33d"
     }
   ]
 }

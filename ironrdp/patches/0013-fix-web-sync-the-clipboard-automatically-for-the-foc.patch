@@ -1,8 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: meanaverage <18336095+meanaverage@users.noreply.github.com>
 Date: Wed, 30 Sep 2026 16:48:56 -0700
-Subject: [PATCH 13/17] fix(web): sync the clipboard automatically for the
- focused session only
+Subject: [PATCH] fix(web): sync the clipboard automatically for the focused
+ session only
 
 With several sessions on a page, each one polled the local clipboard and sent
 it to its server, and wrote whatever its server copied to the local clipboard
@@ -21,7 +21,7 @@ A remote copy on a session without the focus waits until that session gets it
  4 files changed, 96 insertions(+), 8 deletions(-)
 
 diff --git a/web-client/iron-remote-desktop/src/iron-remote-desktop.svelte b/web-client/iron-remote-desktop/src/iron-remote-desktop.svelte
-index 4f424801..63824cc6 100644
+index 7b656506..be98c63c 100644
 --- a/web-client/iron-remote-desktop/src/iron-remote-desktop.svelte
 +++ b/web-client/iron-remote-desktop/src/iron-remote-desktop.svelte
 @@ -73,6 +73,8 @@
@@ -42,10 +42,10 @@ index 4f424801..63824cc6 100644
          document.removeEventListener('visibilitychange', visibilityChangeHandler);
      });
 diff --git a/web-client/iron-remote-desktop/src/services/clipboard.service.ts b/web-client/iron-remote-desktop/src/services/clipboard.service.ts
-index d0a52f37..65bd4cb3 100644
+index ed714fb9..12798e03 100644
 --- a/web-client/iron-remote-desktop/src/services/clipboard.service.ts
 +++ b/web-client/iron-remote-desktop/src/services/clipboard.service.ts
-@@ -256,13 +256,29 @@ export class ClipboardService {
+@@ -273,13 +273,29 @@ export class ClipboardService {
                  : undefined;
      }
  
@@ -77,7 +77,7 @@ index d0a52f37..65bd4cb3 100644
                  .catch((err) => console.error('Failed to set client clipboard: ' + err));
          } else {
              this.pendingFocus = fn;
-@@ -270,9 +286,12 @@ export class ClipboardService {
+@@ -287,9 +303,12 @@ export class ClipboardService {
      }
  
      /**
@@ -91,7 +91,7 @@ index d0a52f37..65bd4cb3 100644
          const pending = this.pendingFocus;
          this.pendingFocus = null;
          if (pending) {
-@@ -351,7 +370,7 @@ export class ClipboardService {
+@@ -368,7 +387,7 @@ export class ClipboardService {
                  return;
              }
  
@@ -100,7 +100,7 @@ index d0a52f37..65bd4cb3 100644
                  return;
              }
  
-@@ -415,9 +434,15 @@ export class ClipboardService {
+@@ -432,9 +451,15 @@ export class ClipboardService {
                  values[kind] = value;
              }
  
@@ -120,10 +120,10 @@ index d0a52f37..65bd4cb3 100644
  
                  const clipboardData = new this.module.ClipboardData();
 diff --git a/web-client/iron-remote-desktop/src/services/clipboardLifecycle.test.ts b/web-client/iron-remote-desktop/src/services/clipboardLifecycle.test.ts
-index 11881c4c..645829cf 100644
+index 0e2f243f..415221eb 100644
 --- a/web-client/iron-remote-desktop/src/services/clipboardLifecycle.test.ts
 +++ b/web-client/iron-remote-desktop/src/services/clipboardLifecycle.test.ts
-@@ -27,8 +27,14 @@ const module = {
+@@ -28,8 +28,14 @@ const module = {
      },
  } as unknown as RemoteDesktopModule;
  
@@ -139,7 +139,7 @@ index 11881c4c..645829cf 100644
      const clipboard = new ClipboardService(service, module);
      await clipboard.initClipboard();
      service.sessionStartedObservable.publish(null);
-@@ -88,8 +94,16 @@ describe('clipboard lifecycle', () => {
+@@ -89,8 +95,16 @@ describe('clipboard lifecycle', () => {
          vi.useRealTimers();
          vi.restoreAllMocks();
          vi.unstubAllGlobals();
@@ -156,9 +156,9 @@ index 11881c4c..645829cf 100644
      it('keeps monitoring one session when another component is disposed', async () => {
          const one = await started();
          const two = await started();
-@@ -146,4 +160,44 @@ describe('clipboard lifecycle', () => {
- 
-         expect(written).toEqual([]);
+@@ -225,4 +239,44 @@ describe('clipboard lifecycle', () => {
+         expect(written).toEqual(['from-remote']);
+         clipboard.dispose();
      });
 +
 +    it('only the focused session reads the local clipboard', async () => {
@@ -202,10 +202,10 @@ index 11881c4c..645829cf 100644
 +    });
  });
 diff --git a/web-client/iron-remote-desktop/src/services/remote-desktop.service.ts b/web-client/iron-remote-desktop/src/services/remote-desktop.service.ts
-index 61f7940f..081e2caa 100644
+index ba73d174..a2d98477 100644
 --- a/web-client/iron-remote-desktop/src/services/remote-desktop.service.ts
 +++ b/web-client/iron-remote-desktop/src/services/remote-desktop.service.ts
-@@ -306,6 +306,12 @@ export class RemoteDesktopService {
+@@ -307,6 +307,12 @@ export class RemoteDesktopService {
          this.scaleObservable.publish(scale);
      }
  

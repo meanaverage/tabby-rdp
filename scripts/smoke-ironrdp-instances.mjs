@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawn } from 'node:child_process'
 import WebSocket from 'ws'
-import ts from 'typescript'
+import ts from '@typescript/typescript6'
 
 // Compile the DOM-facing application code for this page. Extract the actual DesktopSession class unchanged so
 // its cleanup is exercised without loading the surrounding Angular/Node service in a plain browser.
@@ -19,9 +19,17 @@ const app = new Map(await Promise.all(['sessionLog', 'connectionStatus', 'osd', 
 const service = ts.createSourceFile('desktop.service.ts', await readFile(new URL('../src/desktop.service.ts', import.meta.url), 'utf8'), ts.ScriptTarget.Latest, true)
 const sessionClass = service.statements.find(node => ts.isClassDeclaration(node) && node.name?.text === 'DesktopSession')
 if (!sessionClass) throw new Error('DesktopSession class not found')
+const fileTransfer = ts.createSourceFile('fileTransfer.ts', await readFile(new URL('../src/fileTransfer.ts', import.meta.url), 'utf8'), ts.ScriptTarget.Latest, true)
+const desktopToast = fileTransfer.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'createDesktopToast')
+if (!desktopToast) throw new Error('createDesktopToast function not found')
+app.set('/app/desktopToast.js', compile(desktopToast.getText(fileTransfer)))
 app.set('/app/desktopSession.js', compile(`import { SessionLog } from './sessionLog.js';
 import { terminalInputs } from './hostCompat.js';
-import { renderOsd } from './osd.js';\n` + sessionClass.getText(service)))
+import { renderOsd } from './osd.js';
+import { createDesktopToast } from './desktopToast.js';
+// Only IronRDP views are mounted in this browser fixture. DesktopSession also checks the native view's class.
+class FreeRDPView {}
+` + sessionClass.getText(service)))
 
 const html = `<!doctype html><html><body><pre id="result">PENDING</pre><script type="module">
 try {
@@ -86,6 +94,10 @@ try {
         const mounted = await mount(session.host);
         session.ui = mounted.ui;
         session.state = 'connected';
+        session.showClipboardToast('Retry', [{ label: 'Copy', run () {} }], 0);
+        check(!!session.overlay.querySelector('.trd-clipboard-toast'), 'clipboard notice was not rendered');
+        session.overlay.querySelector('.trd-clipboard-toast button.btn-link').click();
+        check(!session.overlay.querySelector('.trd-clipboard-toast'), 'clipboard notice was not dismissed');
         session.setVisible(true);
         session.ui.setVisibility(true);
         const canvas = session.canvas(), context = canvas.getContext('2d');

@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.7.0
+
+- Update the FreeRDP WebSocket transport dependency from `ws` 8.22.1 to 8.23.0. The update fixes a denial of service in which automatic Pong responses could exhaust process memory. [CVE-2026-140009](https://github.com/advisories/GHSA-37g9-w4hg-h9qr)
+- Bundle FreeRDP and WinPR 3.34.1, IronRDP web component 0.12.0 and RDP backend 0.8.0.
+- IronRDP can receive clipboard updates when local read permission is denied and resume sending when permission returns. Failed remote copies can be retried. Switching panes or reconnecting preserves copy order and prevents clipboard contents from reaching the wrong desktop.
+
+## 0.7.0-beta.1
+
+**Changed**
+- Rebase the bundled IronRDP client on the upstream web component 0.12.0 and RDP backend 0.8.0.
+- Update the bundled FreeRDP and WinPR WebAssembly build to 3.34.1.
+- Update the WebSocket transport library `ws` to 8.23.0, Angular to 22.3.0 and Playwright to 1.65.1.
+
+**Fixed**
+- IronRDP keeps copying from the remote desktop when permission to read this computer's clipboard is denied. Granting read access resumes outgoing sync on the same connection. If an incoming clipboard write fails, choose **Copy from remote desktop** in the notification or the tab menu to retry the latest copy. Retrying keeps any **Save to Downloads** offer available. Switching panes or reconnecting during a pending write preserves copy order and prevents a remote copy from being sent to the next desktop.
+- IronRDP refreshes the clipboard after a focus change before applying a queued remote copy, so it preserves newer local text. New remote offers retire obsolete manual copy prompts.
+
 ## 0.6.4
 
 **Added**

@@ -28,7 +28,7 @@ Gateway transports, credential store and certificate/NLA prompts. Each FreeRDP a
 FreeRDP shares clipboard **text and files/folders** the ways the clipboard setting allows (both ways, only from the remote desktop, or
 off, which leaves the clipboard channel out); in view only, no clipboard goes either way. It does **not** yet implement pictures on the clipboard, audio
 playback/capture, shared folders, or Hyper-V VMConnect.
-The supplied FreeRDP 3.33.1 build uses bitmap decoding (and the graphics pipeline for GNOME), with optional H.264
+The supplied FreeRDP 3.34.1 build uses bitmap decoding (and the graphics pipeline for GNOME), with optional H.264
 codecs disabled. Authentication uses NTLM on every platform. Windows SSPI and Kerberos are not provided; the earlier native Windows client could use SSPI. Domain-policy behavior remains unqualified. Hyper-V consoles that inherit the global client setting continue to use IronRDP.
 
 This is FreeRDP's core compiled to WebAssembly with Tabby's adapter and canvas. It is not FreeRDP's separate SDL/browser
@@ -37,7 +37,7 @@ with the earlier native integration. Synthetic tests cannot qualify a particular
 
 ## Native comparison build
 
-Native builds are generated on demand for development and benchmarks, and retained as CI artifacts. They are not committed or published as dependencies. Build on each intended OS and CPU architecture. Requires Node 18+, CMake, a C compiler and an OpenSSL 3 development
+Native builds are generated on demand for development and benchmarks, and retained as CI artifacts. They are not committed or published as dependencies. Build on each intended OS and CPU architecture. Requires Git, Node 18+, CMake, a C compiler and an OpenSSL 3 development
 installation with its license text. macOS also needs Xcode command-line tools; Linux needs `patchelf`; Windows
 needs Visual Studio C++ build tools (including `dumpbin`), Perl and Ninja for the target architecture.
 
@@ -56,7 +56,8 @@ CMake, e.g. `-DCMAKE_TOOLCHAIN_FILE=/path/to/vcpkg.cmake`. Build from this repos
 package does not contain the build tools or native source.
 
 The script downloads the source archive identified by `freerdp-source.json`, verifies its pinned SHA-256, and builds
-an unmodified FreeRDP with `options.cmake`. Build tools and source stay under `.qa/freerdp-build`. The output is
+FreeRDP with `options.cmake`. Both builds apply the patch in `native/patches/` to fix a 3.34.1 compile error
+when the RemoteApp (RAIL) channel is disabled. Build tools and source stay under `.qa/freerdp-build`. The output is
 `native/bin/<platform>-<arch>/`, including the helper, its FreeRDP/WinPR/OpenSSL libraries and NTLM's required OpenSSL
 legacy provider, license notices and a
 `BUILD.json` with source identity and artifact hashes. macOS libraries are relocated beside the executable and signed
@@ -90,7 +91,7 @@ npm run build
 ```
 
 Alternatively set `EMSDK` to an installation of that version. The script verifies the FreeRDP, LibreSSL and zlib
-source archives, builds static WASM libraries, and records source/artifact hashes in `wasm/freerdp/BUILD.json`.
+source archives, builds static WASM libraries, and records source, patch and artifact hashes in `wasm/freerdp/BUILD.json`.
 The portable output and licenses are committed and included in the plugin package. CI rebuilds them with normalized compiler paths and timestamps, compares every file byte for byte, and requires this comparison and protocol tests before release staging. It never downloads a compiler
 or builds at connection time. Native comparison binaries are not published with the plugin.
 

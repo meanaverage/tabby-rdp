@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url'
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const pins = JSON.parse(readFileSync(join(root, 'native/wasm-source.json')))
 const freerdp = JSON.parse(readFileSync(join(root, 'native/freerdp-source.json')))
+const railPatch = 'native/patches/3.34.1-guard-rail-ipc.patch'
 const work = join(root, '.qa/freerdp-wasm'), prefix = join(work, 'install')
 const emsdk = resolve(process.env.EMSDK || join(root, '.qa/emsdk'))
 const emcmake = join(emsdk, 'upstream/emscripten/emcmake')
@@ -45,6 +46,7 @@ configure('libressl', ssl, ['-DLIBRESSL_APPS=OFF', '-DLIBRESSL_TESTS=OFF'])
 const zlib = await source('zlib', pins.zlib, `zlib-${pins.zlib.version}.tar.gz`)
 configure('zlib', zlib, ['-DZLIB_BUILD_SHARED=OFF', '-DZLIB_BUILD_TESTING=OFF'])
 const sourceDir = await source('freerdp', freerdp, `freerdp-${freerdp.version}.tar.gz`)
+run('git', ['apply', '--directory=.qa/freerdp-wasm/freerdp', railPatch])
 const build = configure('freerdp', join(root, 'native'), [`-DFREERDP_SOURCE_DIR=${sourceDir}`, `-DOPENSSL_ROOT_DIR=${prefix}`])
 const destination = join(root, 'wasm/freerdp')
 rmSync(destination, { recursive: true, force: true })
@@ -58,7 +60,7 @@ copyFileSync(join(sourceDir, 'winpr/libwinpr/sysinfo/cpufeatures/NOTICE'), join(
 const unicode = readFileSync(join(sourceDir, 'winpr/libwinpr/crt/unicode_builtin.c'), 'utf8').match(/^\/\*[\s\S]*?\*\//)?.[0]
 if (!unicode?.includes('Unicode, Inc.')) throw new Error('Review the Unicode license')
 writeFileSync(join(destination, 'licenses/Unicode-NOTICE'), unicode + '\n')
-const sources = ['native/main.c', 'native/wasm-io.h', 'native/options.cmake', 'native/CMakeLists.txt', 'native/wasm-source.json', 'scripts/build-freerdp-wasm.mjs']
+const sources = ['native/main.c', 'native/wasm-io.h', 'native/options.cmake', 'native/CMakeLists.txt', 'native/wasm-source.json', 'scripts/build-freerdp-wasm.mjs', railPatch]
 const files = dir => readdirSync(dir, { withFileTypes: true }).flatMap(e => e.isDirectory() ? files(join(dir, e.name)) : [join(dir, e.name)])
 writeFileSync(join(destination, 'BUILD.json'), JSON.stringify({ freerdp, toolchain: pins, buildSources: Object.fromEntries(sources.map(p => [p, hash(join(root, p))])),
     files: files(destination).filter(p => !p.endsWith('BUILD.json')).map(p => ({ path: p.slice(destination.length + 1), sha256: hash(p) })) }, null, 2) + '\n')

@@ -1,8 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: meanaverage <18336095+meanaverage@users.noreply.github.com>
 Date: Sun, 27 Sep 2026 01:44:42 -0700
-Subject: [PATCH 07/17] feat(web): microphone redirection (AUDIO_INPUT) through
- an `audioInput` callback
+Subject: [PATCH] feat(web): microphone redirection (AUDIO_INPUT) through an
+ `audioInput` callback
 
 The web client could not redirect a microphone. With the new
 `audioInput(callback)` extension, it advertises audio capture
@@ -29,41 +29,32 @@ backend accepts.
 
 [MS-RDPEAI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpeai/
 ---
- Cargo.lock                                    |   1 +
- .../tests/rdpeai/client.rs                    | 115 ++++-
- crates/ironrdp-web/Cargo.toml                 |   1 +
- crates/ironrdp-web/src/audio_input.rs         | 424 ++++++++++++++++++
- crates/ironrdp-web/src/lib.rs                 |   1 +
- crates/ironrdp-web/src/session.rs             |  55 ++-
- .../src/audioInput.test.ts                    |  48 ++
- .../iron-remote-desktop-rdp/src/main.ts       |  23 +
- 8 files changed, 665 insertions(+), 3 deletions(-)
- create mode 100644 crates/ironrdp-web/src/audio_input.rs
- create mode 100644 web-client/iron-remote-desktop-rdp/src/audioInput.test.ts
+ Cargo.lock                                         |   1 +
+ .../ironrdp-testsuite-core/tests/rdpeai/client.rs  | 113 +++++-
+ crates/ironrdp-web/Cargo.toml                      |   1 +
+ crates/ironrdp-web/src/audio_input.rs              | 424 +++++++++++++++++++++
+ crates/ironrdp-web/src/lib.rs                      |   1 +
+ crates/ironrdp-web/src/session.rs                  |  52 +++
+ .../iron-remote-desktop-rdp/src/audioInput.test.ts |  48 +++
+ web-client/iron-remote-desktop-rdp/src/main.ts     |  23 ++
+ 8 files changed, 662 insertions(+), 1 deletion(-)
 
 diff --git a/Cargo.lock b/Cargo.lock
-index 08eb89da..130bb127 100644
+index 45ac11a9..98ce8b08 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -3560,6 +3560,7 @@ dependencies = [
-  "ironrdp-pdu",
+@@ -3950,6 +3950,7 @@ dependencies = [
   "ironrdp-propertyset",
   "ironrdp-rdcleanpath",
+  "ironrdp-rdpecam",
 + "ironrdp-rdpeai",
   "ironrdp-rdpfile",
   "ironrdp-svc",
   "ironrdp-vmconnect",
 diff --git a/crates/ironrdp-testsuite-core/tests/rdpeai/client.rs b/crates/ironrdp-testsuite-core/tests/rdpeai/client.rs
-index 94c737ac..a12db774 100644
+index 17b2ffd3..aa27f767 100644
 --- a/crates/ironrdp-testsuite-core/tests/rdpeai/client.rs
 +++ b/crates/ironrdp-testsuite-core/tests/rdpeai/client.rs
-@@ -1,5 +1,5 @@
- use core::sync::atomic::{AtomicUsize, Ordering};
--use std::sync::Arc;
-+use std::sync::{Arc, Mutex};
- 
- use ironrdp_core::{decode, encode_vec};
- use ironrdp_dvc::DvcProcessor as _;
 @@ -7,7 +7,7 @@ use ironrdp_rdpeai::client::{AudioPacketSink, RdpeaiCaptureHandler, RdpeaiClient
  use ironrdp_rdpeai::pdu::{
      FormatChangePdu, FormatsPdu, OpenPdu, OpenReplyPdu, RdpeaiPdu, Version, VersionPdu, pcm_format,
@@ -73,9 +64,9 @@ index 94c737ac..a12db774 100644
  
  struct MockCapture {
      formats: Vec<AudioFormat>,
-@@ -275,3 +275,114 @@ fn out_of_sequence_version_is_ignored() {
-     assert_eq!(set_format_calls.load(Ordering::Relaxed), 1);
-     assert!(matches!(decode_dvc(&change_out[0]), RdpeaiPdu::FormatChange(_)));
+@@ -787,3 +787,114 @@ fn negotiated_formats_keep_client_order_and_only_offered_formats() {
+     // Client preference order, limited to what the server offered.
+     assert_eq!(reply.formats, vec![mono_48k, mono_16k]);
  }
 +
 +/// Records what `open` got, and keeps the sink to push captured audio later (as a host that captures on its own
@@ -189,17 +180,17 @@ index 94c737ac..a12db774 100644
 +    assert_eq!(*uplinked.lock().unwrap(), vec![(3, 3)]);
 +}
 diff --git a/crates/ironrdp-web/Cargo.toml b/crates/ironrdp-web/Cargo.toml
-index 8c496225..88a95b8c 100644
+index 7eebb912..7d5baa21 100644
 --- a/crates/ironrdp-web/Cargo.toml
 +++ b/crates/ironrdp-web/Cargo.toml
-@@ -43,6 +43,7 @@ ironrdp-egfx.path = "../ironrdp-egfx"
- ironrdp-cliprdr-format.path = "../ironrdp-cliprdr-format"
+@@ -43,6 +43,7 @@ ironrdp-cliprdr-format.path = "../ironrdp-cliprdr-format"
+ ironrdp-egfx.path = "../ironrdp-egfx"
  ironrdp-futures.path = "../ironrdp-futures"
  ironrdp-pdu.path = "../ironrdp-pdu"
 +ironrdp-rdpeai.path = "../ironrdp-rdpeai"
  ironrdp-rdcleanpath.path = "../ironrdp-rdcleanpath"
+ ironrdp-rdpecam.path = "../ironrdp-rdpecam"
  ironrdp-vmconnect.path = "../ironrdp-vmconnect"
- ironrdp-propertyset.path = "../ironrdp-propertyset"
 diff --git a/crates/ironrdp-web/src/audio_input.rs b/crates/ironrdp-web/src/audio_input.rs
 new file mode 100644
 index 00000000..5f21f8ec
@@ -631,7 +622,7 @@ index 00000000..5f21f8ec
 +    }
 +}
 diff --git a/crates/ironrdp-web/src/lib.rs b/crates/ironrdp-web/src/lib.rs
-index 9002dbb7..8ac2b44b 100644
+index 495de215..6bb2bbf1 100644
 --- a/crates/ironrdp-web/src/lib.rs
 +++ b/crates/ironrdp-web/src/lib.rs
 @@ -16,6 +16,7 @@ extern crate getrandom4 as _;
@@ -639,30 +630,30 @@ index 9002dbb7..8ac2b44b 100644
  
  mod audio;
 +mod audio_input;
+ mod camera;
  mod canvas;
  mod clipboard;
- mod error;
 diff --git a/crates/ironrdp-web/src/session.rs b/crates/ironrdp-web/src/session.rs
-index 014878fa..a96ae6e3 100644
+index 07dbba54..4eab6379 100644
 --- a/crates/ironrdp-web/src/session.rs
 +++ b/crates/ironrdp-web/src/session.rs
-@@ -93,6 +93,7 @@ struct SessionBuilderInner {
+@@ -100,6 +100,7 @@ struct SessionBuilderInner {
+ 
      use_display_control: bool,
-     use_graphics_pipeline: bool,
      audio_playback_callback: Option<js_sys::Function>,
 +    audio_input_callback: Option<js_sys::Function>,
-     enable_credssp: bool,
-     enable_server_pointer: bool,
-     legacy_graphics: bool,
-@@ -140,6 +141,7 @@ impl Default for SessionBuilderInner {
+     camera_callback: Option<js_sys::Function>,
+     camera_name: Option<String>,
+     camera_h264: bool,
+@@ -158,6 +159,7 @@ impl Default for SessionBuilderInner {
+ 
              use_display_control: false,
-             use_graphics_pipeline: false,
              audio_playback_callback: None,
 +            audio_input_callback: None,
-             enable_credssp: true,
-             enable_server_pointer: true,
-             legacy_graphics: false,
-@@ -267,6 +269,10 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
+             camera_callback: None,
+             camera_name: None,
+             camera_h264: false,
+@@ -323,6 +325,10 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
                  // A function receiving the audio (see audio::to_js); anything else turns playback off.
                  self.0.borrow_mut().audio_playback_callback = audio_playback.dyn_into::<js_sys::Function>().ok();
              };
@@ -670,10 +661,10 @@ index 014878fa..a96ae6e3 100644
 +                // A function told when to capture (see audio_input::to_js); anything else turns the microphone off.
 +                self.0.borrow_mut().audio_input_callback = audio_input.dyn_into::<js_sys::Function>().ok();
 +            };
-             |enable_credssp: bool| { self.0.borrow_mut().enable_credssp = enable_credssp };
-             |enable_server_pointer: bool| { self.0.borrow_mut().enable_server_pointer = enable_server_pointer };
-             |legacy_graphics: bool| { self.0.borrow_mut().legacy_graphics = legacy_graphics };
-@@ -446,6 +452,13 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
+             |camera: JsValue| {
+                 // A function told when to capture (see camera::to_js); anything else turns the camera off.
+                 self.0.borrow_mut().camera_callback = camera.dyn_into::<js_sys::Function>().ok();
+@@ -592,6 +598,13 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
          // Audio playback (RDPSND) when a callback takes the audio.
          let audio_playback_callback = self.0.borrow().audio_playback_callback.clone();
          config.enable_audio_playback = audio_playback_callback.is_some();
@@ -687,10 +678,10 @@ index 014878fa..a96ae6e3 100644
  
          let enable_server_pointer = self.0.borrow().enable_server_pointer;
          config.enable_server_pointer = enable_server_pointer;
-@@ -540,6 +553,10 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
-             audio_backend: audio_playback_callback
-                 .as_ref()
-                 .map(|_| crate::audio::WasmAudioBackend::new(input_events_tx.clone())),
+@@ -731,6 +744,10 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
+                 .then(|| crate::audio::WasmAudioBackend::new(input_events_tx.clone())),
+             camera_channels,
+             use_graphics_pipeline,
 +            audio_input_listener: audio_input.as_ref().map(|sink| crate::audio_input::AudioInputListener {
 +                tx: input_events_tx.clone(),
 +                sink: sink.clone(),
@@ -698,16 +689,16 @@ index 014878fa..a96ae6e3 100644
          })
          .await?;
  
-@@ -564,6 +581,8 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
+@@ -753,6 +770,8 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
              set_cursor_style_callback_context,
-             canvas_resized_callback,
+             canvas_resized_callback: self.0.borrow().canvas_resized_callback.clone(),
              audio_playback_callback,
 +            audio_input_callback,
 +            audio_input,
- 
-             input_events_rx: RefCell::new(Some(input_events_rx)),
-             rdp_reader: RefCell::new(Some(rdp_reader)),
-@@ -585,6 +604,10 @@ pub(crate) enum RdpInputEvent {
+             camera_callback,
+             camera,
+             monitor_layout_callback,
+@@ -870,6 +889,10 @@ pub(crate) enum RdpInputEvent {
      Printer(crate::printer::PrinterBackendMessage),
      /// RDPSND backend → event loop: audio for the JS callback. See [`crate::audio::AudioMessage`].
      Audio(crate::audio::AudioMessage),
@@ -715,20 +706,20 @@ index 014878fa..a96ae6e3 100644
 +    AudioInput(crate::audio_input::AudioInputMessage),
 +    /// Microphone backend → event loop: captured audio for the server.
 +    AudioInputUplink(crate::audio_input::AudioInputUplink),
-     FastPath(FastPathInputEvents),
-     Resize {
-         width: u32,
-@@ -616,6 +639,9 @@ pub(crate) struct Session {
+     /// Camera backend → event loop: a capture request for the JS callback. See [`crate::camera::CameraMessage`].
+     Camera(crate::camera::CameraMessage),
+     /// Camera backend → event loop: device channel PDUs for the server, already encoded.
+@@ -905,6 +928,9 @@ pub(crate) struct Session {
      set_cursor_style_callback_context: JsValue,
      canvas_resized_callback: Option<js_sys::Function>,
      audio_playback_callback: Option<js_sys::Function>,
 +    audio_input_callback: Option<js_sys::Function>,
 +    /// Takes the PCM that JS captures (`audio_input_data`), when the microphone is on.
 +    audio_input: Option<crate::audio_input::AudioInputSink>,
- 
-     // Consumed when `run` is called
-     input_events_rx: RefCell<Option<mpsc::UnboundedReceiver<RdpInputEvent>>>,
-@@ -934,6 +960,17 @@ impl iron_remote_desktop::Session for Session {
+     camera_callback: Option<js_sys::Function>,
+     /// Takes the frames JS pushes with `camera_sample`, when the camera is on.
+     camera: Option<crate::camera::CameraSink>,
+@@ -1246,6 +1272,14 @@ impl iron_remote_desktop::Session for Session {
                              }
                              Vec::new()
                          }
@@ -740,15 +731,22 @@ index 014878fa..a96ae6e3 100644
 +                            }
 +                            Vec::new()
 +                        }
+                         RdpInputEvent::Camera(message) => {
+                             if let Some(callback) = &self.camera_callback {
+                                 if let Err(error) = callback.call1(&JsValue::NULL, &crate::camera::to_js(message)) {
+@@ -1254,6 +1288,9 @@ impl iron_remote_desktop::Session for Session {
+                             }
+                             Vec::new()
+                         }
 +                        RdpInputEvent::AudioInputUplink(uplink) => {
 +                            vec![ActiveStageOutput::ResponseFrame(active_stage.encode_dvc_messages(uplink.into_messages())?)]
 +                        }
-                         RdpInputEvent::TerminateSession => {
-                             active_stage.graceful_shutdown()
-                                 .context("graceful shutdown")?
-@@ -1332,6 +1369,16 @@ impl iron_remote_desktop::Session for Session {
- 
-                 return Ok(JsValue::NULL);
+                         RdpInputEvent::CameraUplink(uplink) => {
+                             vec![ActiveStageOutput::ResponseFrame(active_stage.encode_dvc_messages(uplink.into_messages())?)]
+                         }
+@@ -1665,6 +1702,16 @@ impl iron_remote_desktop::Session for Session {
+                 drop(camera_wanted);
+                 return Ok(JsValue::from(self.camera()?.wanted()));
              };
 +            |audio_input_data: JsValue| {
 +                // Interleaved 16-bit little-endian PCM in the format of the last `open` (a Uint8Array).
@@ -763,35 +761,32 @@ index 014878fa..a96ae6e3 100644
          }
  
          Err(
-@@ -1647,6 +1694,7 @@ struct ConnectParams {
-     use_display_control: bool,
-     use_graphics_pipeline: bool,
+@@ -1989,6 +2036,7 @@ struct ConnectParams {
      audio_backend: Option<crate::audio::WasmAudioBackend>,
+     camera_channels: Option<crate::camera::CameraChannels>,
+     use_graphics_pipeline: bool,
 +    audio_input_listener: Option<crate::audio_input::AudioInputListener>,
  }
  
  fn default_printer_driver_name() -> String {
-@@ -1699,6 +1747,7 @@ async fn connect(
+@@ -2086,6 +2134,7 @@ async fn connect(
+         computer_name,
          use_display_control,
-         use_graphics_pipeline,
          audio_backend,
 +        audio_input_listener,
+         camera_channels,
+         use_graphics_pipeline,
      }: ConnectParams,
- ) -> Result<(connector::ConnectionResult, WebSocket), IronError> {
-     let mut framed = ironrdp_futures::LocalFuturesFramed::new(ws);
-@@ -1752,7 +1801,11 @@ async fn connect(
-     if use_display_control {
-         drdynvc = drdynvc.with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new())));
+@@ -2126,6 +2175,9 @@ async fn connect(
+     if let Some((enumeration, device)) = camera_channels {
+         dynamic_channels = dynamic_channels.with_dynamic_channel(enumeration).with_listener(device);
      }
--    if use_graphics_pipeline || use_display_control {
-+    let audio_input = audio_input_listener.is_some();
 +    if let Some(listener) = audio_input_listener {
-+        drdynvc = drdynvc.with_listener(listener);
++        dynamic_channels = dynamic_channels.with_listener(listener);
 +    }
-+    if use_graphics_pipeline || use_display_control || audio_input {
-         connector.attach_static_channel(drdynvc);
-     }
+     connector.attach_static_channel(dynamic_channels);
  
+     let kerberos_config = url::Url::parse(kdc_proxy_url.unwrap_or_default().as_str())
 diff --git a/web-client/iron-remote-desktop-rdp/src/audioInput.test.ts b/web-client/iron-remote-desktop-rdp/src/audioInput.test.ts
 new file mode 100644
 index 00000000..a482e2fd
@@ -847,10 +842,10 @@ index 00000000..a482e2fd
 +    });
 +});
 diff --git a/web-client/iron-remote-desktop-rdp/src/main.ts b/web-client/iron-remote-desktop-rdp/src/main.ts
-index 50a7b6a1..bf0e2cdb 100644
+index c6930313..59a085df 100644
 --- a/web-client/iron-remote-desktop-rdp/src/main.ts
 +++ b/web-client/iron-remote-desktop-rdp/src/main.ts
-@@ -58,6 +58,29 @@ export function audioPlayback(callback: (message: unknown) => void): Extension {
+@@ -55,6 +55,29 @@ export function audioPlayback(callback: (message: unknown) => void): Extension {
      return new Extension('audio_playback', callback);
  }
  
@@ -877,6 +872,6 @@ index 50a7b6a1..bf0e2cdb 100644
 +    return new Extension('audio_input_data', bytes);
 +}
 +
- export function kdcProxyUrl(url: string): Extension {
-     return new Extension('kdc_proxy_url', url);
- }
+ /**
+  * Redirects a camera through the callback described in README.md, Camera.
+  * Start messages name the size and the format the server picked, `'mjpeg'` or `'h264'`; a stop message ends the capture.

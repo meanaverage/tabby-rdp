@@ -74,11 +74,19 @@ jobs:
           name: vendor-rebuilt
           path: vendor/
           if-no-files-found: error
-      - name: The RDP package's tests
+      - name: Web component tests and type check
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        working-directory: ${{ runner.temp }}/ironrdp/web-client/iron-remote-desktop
+        run: |
+          npm test
+          npm run check
+      - name: RDP backend tests and type check
         # They import wasm-pack's output, which the build made.
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         working-directory: ${{ runner.temp }}/ironrdp/web-client/iron-remote-desktop-rdp
-        run: npx vitest run
+        run: |
+          npm test
+          npm run check
 
   rust-tests:
     name: Rust tests of the patched crates
@@ -109,7 +117,6 @@ jobs:
           crates=$({ echo ironrdp-testsuite-core; sed -n 's#^diff --git a/crates/\([^/]*\)/.*#\1#p' "$GITHUB_WORKSPACE"/ironrdp/patches/*.patch; } | sort -u | grep -vx ironrdp-web)
           echo "Testing ironrdp-web and:" $crates
           failed=0
-          # Patch 60 carries upstream's corrected 8-bit drive-name wire tests; no RDPDR exclusions.
           cargo test --locked --no-fail-fast --lib --tests $(printf -- '-p %s ' $crates) || failed=1
           # Skipped, each by its exact name: ironrdp-web's clipboard tests that call into JavaScript, which only a
           # browser has (here they panic: "cannot call wasm-bindgen imported functions on non-wasm targets"). The

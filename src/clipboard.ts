@@ -72,6 +72,9 @@ export function narrowest (...modes: ClipboardMode[]): ClipboardMode {
 
 /** What setUpClipboard uses of IronRDP's component (its `irgUserInteraction`). */
 export interface ClipboardComponent {
+    onClipboardRemoteUpdateCallback? (callback: () => void): void
+    hasRemoteClipboardData? (): boolean
+    saveRemoteClipboardData? (): Promise<void>
     enableFileTransfer (provider: ClipboardProvider): unknown
     setEnableClipboard (enable: boolean): void
     /** For view only (IronRDP patch 69); checked for here, called by DesktopSession.pauseClipboard. */
@@ -89,6 +92,16 @@ export interface ClipboardSetUp {
     mode: ClipboardMode
     /** Stops the component's reading of this computer's clipboard; it stays stopped while `sending` says no. */
     stopSending: () => void
+    /** An action for the menu or notification while this connection has a remote copy waiting. */
+    pendingCopy: () => (() => Promise<void>) | undefined
+}
+
+export const COPY_FROM_REMOTE = 'Copy from remote desktop'
+
+interface ClipboardRecovery {
+    receiving: () => boolean
+    clear?: () => void
+    toast: (text: string, actions?: { label: string, run: () => void }[], hideAfter?: number) => void
 }
 
 /**
@@ -96,7 +109,9 @@ export interface ClipboardSetUp {
  * clipboard) and turns off what the mode doesn't allow. `sending` says whether this computer's clipboard may still go
  * to the desktop: while it may, a paste of files ends with the component's reading started again, as usual.
  */
-export function setUpClipboard (ui: ClipboardComponent, provider: ClipboardProvider, mode: ClipboardMode, sending: () => boolean): ClipboardSetUp {
+export function setUpClipboard (
+    ui: ClipboardComponent, provider: ClipboardProvider, mode: ClipboardMode, sending: () => boolean, recovery?: ClipboardRecovery,
+): ClipboardSetUp {
     if (typeof ui.setEnableClipboard !== 'function') {
         throw new Error('this build of IronRDP can\'t turn its clipboard off')
     }
@@ -122,7 +137,34 @@ export function setUpClipboard (ui: ClipboardComponent, provider: ClipboardProvi
     if (applied === 'off') {
         ui.setEnableClipboard(false)
     }
-    return { mode: applied, stopSending }
+    const canCopy = () => applied !== 'off' && recovery?.receiving() && ui.hasRemoteClipboardData?.()
+    const copy = async () => {
+        if (!recovery || !ui.saveRemoteClipboardData || !canCopy()) { return }
+        try {
+            await ui.saveRemoteClipboardData()
+        } catch (err) {
+            if (typeof err === 'object' && err !== null && 'clipboardWriteBusy' in err && err.clipboardWriteBusy === true) { return }
+            if (canCopy()) {
+                recovery.toast("Couldn't write to this computer's clipboard. You can retry the copy.", [action])
+            }
+            return
+        }
+        if (recovery.receiving() && !ui.hasRemoteClipboardData?.()) {
+            recovery.toast("Copied to this computer's clipboard.")
+        }
+    }
+    const action = { label: COPY_FROM_REMOTE, run: copy }
+    const pendingCopy = () => ui.saveRemoteClipboardData && canCopy() ? copy : undefined
+    if (recovery && applied !== 'off') {
+        ui.onClipboardRemoteUpdateCallback?.(() => {
+            if (pendingCopy()) {
+                recovery.toast('A copy from the remote desktop is ready.', [action], 15000)
+            } else {
+                recovery.clear?.()
+            }
+        })
+    }
+    return { mode: applied, stopSending, pendingCopy }
 }
 
 /** A paste to all desktops in a tab (see RemoteDesktopService.pasteToAll), split by where this computer's clipboard goes. */

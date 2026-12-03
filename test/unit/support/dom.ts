@@ -57,6 +57,10 @@ export class FakeElement {
         return child
     }
 
+    append (...children: FakeElement[]): void {
+        children.forEach(child => this.appendChild(child))
+    }
+
     prepend (child: FakeElement): void {
         child.parent = this
         this.children.unshift(child)

@@ -4,31 +4,9 @@ Date: Sat, 10 Oct 2026 16:38:42 -0700
 Subject: [PATCH] fix(web): bound queued drive requests and bytes
 
 ---
- crates/ironrdp-rdpdr/src/pdu/efs.rs |   3 +
- crates/ironrdp-web/src/drive.rs     | 381 +++++++++++++++++++++++++++-
- 2 files changed, 377 insertions(+), 7 deletions(-)
+ crates/ironrdp-web/src/drive.rs | 381 +++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 374 insertions(+), 7 deletions(-)
 
-diff --git a/crates/ironrdp-rdpdr/src/pdu/efs.rs b/crates/ironrdp-rdpdr/src/pdu/efs.rs
-index 29f7057a..320b0216 100644
---- a/crates/ironrdp-rdpdr/src/pdu/efs.rs
-+++ b/crates/ironrdp-rdpdr/src/pdu/efs.rs
-@@ -1599,6 +1599,8 @@ impl NtStatus {
-     pub const LOCK_NOT_GRANTED: Self = Self(0xC000_0055);
-     /// STATUS_DISK_FULL
-     pub const DISK_FULL: Self = Self(0xC000_007F);
-+    /// STATUS_INSUFFICIENT_RESOURCES
-+    pub const INSUFFICIENT_RESOURCES: Self = Self(0xC000_009A);
-     /// STATUS_FILE_IS_A_DIRECTORY
-     pub const FILE_IS_A_DIRECTORY: Self = Self(0xC000_00BA);
-     /// STATUS_CANCELLED
-@@ -1634,6 +1636,7 @@ impl Debug for NtStatus {
-             NtStatus::SHARING_VIOLATION => write!(f, "STATUS_SHARING_VIOLATION"),
-             NtStatus::LOCK_NOT_GRANTED => write!(f, "STATUS_LOCK_NOT_GRANTED"),
-             NtStatus::DISK_FULL => write!(f, "STATUS_DISK_FULL"),
-+            NtStatus::INSUFFICIENT_RESOURCES => write!(f, "STATUS_INSUFFICIENT_RESOURCES"),
-             NtStatus::FILE_IS_A_DIRECTORY => write!(f, "STATUS_FILE_IS_A_DIRECTORY"),
-             NtStatus::CANCELLED => write!(f, "STATUS_CANCELLED"),
-             NtStatus::DELETE_PENDING => write!(f, "STATUS_DELETE_PENDING"),
 diff --git a/crates/ironrdp-web/src/drive.rs b/crates/ironrdp-web/src/drive.rs
 index c2ec081f..653d69d8 100644
 --- a/crates/ironrdp-web/src/drive.rs

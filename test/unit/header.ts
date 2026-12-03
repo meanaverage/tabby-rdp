@@ -268,6 +268,7 @@ function actions (on: boolean, stopped: boolean, supportsMicrophone = true) {
         settings: () => ({ microphone: on }),
         canUseMicrophone: () => supportsMicrophone,
         microphoneStoppedFor: () => stopped,
+        pendingClipboardCopy: () => undefined,
         stopMicrophone: () => calls.push('stop'),
         resumeMicrophone: () => calls.push('send again'),
     }
@@ -292,7 +293,7 @@ test('a desktop\'s menu turns its microphone off and on again, while the setting
 
 test('a desktop\'s menu offers paste and typing into all as the desktops showing count, and Type into all while it is on', async () => {
     const { RemoteDesktopContextMenu } = require('../../dist/ui.js')
-    const items = async (showing: number, broadcast: boolean, files = true) => {
+    const items = async (showing: number, broadcast: boolean, files = true, pendingCopy = false) => {
         const calls: string[] = []
         const desktop = {
             has: () => true,
@@ -306,6 +307,7 @@ test('a desktop\'s menu offers paste and typing into all as the desktops showing
             canSaveFoundDesktop: () => false,
             isViewOnly: () => false,
             microphoneStoppedFor: () => false,
+            pendingClipboardCopy: () => pendingCopy ? () => calls.push('copied from remote') : undefined,
             canSignInAgain: () => false,
             rdpClientChoice: () => null,
             settings: () => ({ resize: 'live', zoom: 'fit', sharpness: 'standard', clipboard: 'both', microphone: false }),
@@ -320,12 +322,19 @@ test('a desktop\'s menu offers paste and typing into all as the desktops showing
         const menu = new RemoteDesktopContextMenu(desktop, { cached: () => null, targetOf: async () => null }, {}, {}, { tabs: [] }, {})
         const full = await menu.getItems({ profile: { type: 'rdp' }, element: { nativeElement: {} } }) as any[]
         assert.equal(full.some(i => i.label === 'Send files…'), files)
+        const copy = full.find(i => i.label === 'Copy from remote desktop')
+        assert.equal(!!copy, pendingCopy)
+        if (copy) {
+            copy.click()
+            assert.deepEqual(calls, ['copied from remote'])
+        }
         const all = full
             .filter(i => /all .*desktops in this tab/.test(i.label ?? ''))
         return { labels: all.map(i => `${i.label}${i.type === 'checkbox' ? ` [${i.checked ? 'x' : ' '}]` : ''}`), click: (n: number) => all[n].click(), calls }
     }
     assert.deepEqual((await items(3, false)).labels, ['Paste to all 3 desktops in this tab', 'Type into all 3 desktops in this tab [ ]'])
     assert.deepEqual((await items(1, false)).labels, [])
+    await items(1, false, true, true)
     await items(1, false, false) // FreeRDP has no file-transfer capability.
     // On, while the others' consoles are in front: it can still be turned off from here.
     const on = await items(1, true)

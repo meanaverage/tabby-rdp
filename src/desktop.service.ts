@@ -26,7 +26,7 @@ import { askDesktop, formatAddress } from './desktopForm'
 import { accountKey, accountsOf, ASK_GATEWAY_ACCOUNT, newAccountId, SavedAccount, signInName, signInParts } from './accounts'
 import { ACCOUNT_REMEMBER_UNAVAILABLE, AccountRevisions } from './accountRevisions'
 import { NewAccountInput, STYLE as ACCOUNT_FORM_STYLE } from './accountForm'
-import { FileTransfer, STYLE as FILES_STYLE, uniquePath } from './fileTransfer'
+import { createDesktopToast, FileTransfer, STYLE as FILES_STYLE, uniquePath } from './fileTransfer'
 import { configText, desktopIdOf, DesktopSpec, desktopsFor, DIRECT_KEY, entryText, ExtraDesktopConfig, isDesktopEntry, keyFields, keyParts, keyUser, OWN_DESKTOP, OwnDesktopFound, isLoginOf, sessionKey, signsInAs, specOf, userScope, xrdpUnasked } from './desktops'
 import { RemoteDesktopHelp } from './help'
 import { configNumber, OSD_STYLE, OsdSettings, osdSettings, renderOsd } from './osd'
@@ -112,7 +112,8 @@ const STYLE = `
     align-items: center; justify-content: center; background: rgba(220, 38, 38, 0.85); color: #fff; font-size: 11px;
     pointer-events: none; }
 .trd-overlay.trd-mic-on .trd-mic { display: flex; }
-.trd-overlay.trd-mic-on > .trd-toast { right: 40px; max-width: min(420px, calc(100% - 52px)); }
+.trd-overlay > .trd-clipboard-toast { top: auto; bottom: 12px; }
+.trd-overlay.trd-mic-on > .trd-toast:not(.trd-clipboard-toast) { right: 40px; max-width: min(420px, calc(100% - 52px)); }
 .trd-floating-mic-on .trd-overlay.trd-broadcast-on::before { top: 40px; }
 `
 
@@ -398,6 +399,9 @@ export class DesktopSession {
     clipboardCap: ClipboardMode = 'both'
     /** Stops the sending of this computer's clipboard on this connection. */
     stopSending: (() => void) | null = null
+    pendingClipboardCopy?: () => (() => Promise<void>) | undefined
+    private clipboardToast?: HTMLElement
+    private clipboardToastTimer?: ReturnType<typeof setTimeout>
     /** The shared folders as drives on the remote (see drives.ts), when there were any at connect. */
     drives: SharedDrives | null = null
     /** Decodes H.264 for the graphics pipeline (IronRDP's WebCodecsH264Decoder), when this connection uses it. */
@@ -541,6 +545,7 @@ export class DesktopSession {
 
     setViewOnly (viewOnly: boolean): void {
         this.viewOnly = viewOnly
+        if (viewOnly) { this.clearClipboardToast() }
         this.ui?.setReadOnly?.(viewOnly)
         this.pauseClipboard()
         this.overlay.classList.toggle('trd-view-only-on', viewOnly)
@@ -695,6 +700,25 @@ export class DesktopSession {
         this.connectionDisposers.push(f)
     }
 
+    /** Clipboard retry feedback has its own notice so it can coexist with a remote file offer. */
+    showClipboardToast (text: string, actions: { label: string, run: () => void }[] = [], hideAfter = 6000): void {
+        this.clearClipboardToast()
+        const toast = createDesktopToast(text, actions, () => this.clearClipboardToast())
+        toast.classList.add('trd-clipboard-toast')
+        this.overlay.appendChild(toast)
+        this.clipboardToast = toast
+        if (hideAfter) {
+            this.clipboardToastTimer = setTimeout(() => this.clearClipboardToast(), hideAfter)
+        }
+    }
+
+    clearClipboardToast (): void {
+        clearTimeout(this.clipboardToastTimer)
+        this.clipboardToastTimer = undefined
+        this.clipboardToast?.remove()
+        this.clipboardToast = undefined
+    }
+
     /** Release browser resources and references to one backend, including when its WASM has trapped. */
     endConnection (keepPicture = true): void {
         const clean = (f: () => void) => {
@@ -731,6 +755,8 @@ export class DesktopSession {
         clean(() => this.host.replaceChildren(...picture ? [picture] : []))
         this.ui = null
         this.stopSending = null
+        this.pendingClipboardCopy = undefined
+        clean(() => this.clearClipboardToast())
         clean(() => this.audio?.close())
         this.audio = null
         clean(() => this.h264?.close())
@@ -1213,6 +1239,10 @@ export class RemoteDesktopService {
     canSendFiles (pane: DesktopPane): boolean {
         const session = this.sessions.get(pane)
         return session?.state === 'connected' && !!session.files
+    }
+
+    pendingClipboardCopy (pane: DesktopPane): (() => Promise<void>) | undefined {
+        return this.sessions.get(pane)?.pendingClipboardCopy?.()
     }
 
     /** Whether the pane's desktop is connected (and so can take files). */
@@ -2757,6 +2787,7 @@ export class RemoteDesktopService {
         // Narrowed first: taking the offered files back ends a paste of them, whose hook would start the reading
         // again if the connection still let this computer's clipboard go (see setUpClipboard).
         session.clipboard = narrowed
+        if (narrowed === 'off') { session.clearClipboardToast() }
         if (!clipboardWays(narrowed).toRemote) {
             session.stopSending?.()
             session.files?.revoke()
@@ -4550,7 +4581,14 @@ export class RemoteDesktopService {
             // What it reads for the remote waits for room in the connection (see ServerFlow).
             session.files = new FileTransfer(rdp, session.overlay, m => session.log.push(m), () => this.clipboardWaysOf(session), session.proxy ?? undefined,
                 () => session.viewOnly)
-            const clipboard = setUpClipboard(session.ui, session.files.provider, this.settingsFor(session).clipboard, () => this.clipboardWaysOf(session).toRemote)
+            const ui = session.ui
+            const clipboard = setUpClipboard(ui, session.files.provider, this.settingsFor(session).clipboard,
+                () => this.clipboardWaysOf(session).toRemote, {
+                    receiving: () => alive() && session.ui === ui && !session.viewOnly && this.clipboardWaysOf(session).fromRemote,
+                    clear: () => { if (alive() && session.ui === ui) { session.clearClipboardToast() } },
+                    toast: (text, actions, hideAfter) => session.showClipboardToast(text, actions, hideAfter),
+                })
+            session.pendingClipboardCopy = clipboard.pendingCopy
             session.clipboard = clipboard.mode
             session.stopSending = clipboard.stopSending
             // A desktop in view only connects with its clipboard paused.
