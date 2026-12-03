@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.7.0-beta.1 (unreleased)
+## 0.7.0-beta.1
 
 **Changed**
 - Rebase the bundled IronRDP client on the upstream web component 0.12.0 and RDP backend 0.8.0.
@@ -9,6 +9,7 @@
 
 **Fixed**
 - IronRDP keeps copying from the remote desktop when permission to read this computer's clipboard is denied. Granting read access resumes outgoing sync on the same connection. If an incoming clipboard write fails, choose **Copy from remote desktop** in the notification or the tab menu to retry the latest copy. Retrying keeps any **Save to Downloads** offer available. Switching panes or reconnecting during a pending write preserves copy order and prevents a remote copy from being sent to the next desktop.
+- IronRDP refreshes the clipboard after a focus change before applying a queued remote copy, so it preserves newer local text. New remote offers retire obsolete manual copy prompts.
 
 ## 0.6.4
 
