@@ -44,8 +44,9 @@ For a terminal installation, run `npm install tabby-rdp` in Tabby's plugin folde
 
 <a id="versions-and-recovery"></a>
 
-Choose stable or preview updates in **Settings › Remote Desktop › Updates**. Installation is always your choice;
-restart Tabby afterward. See [versions and recovery](docs/settings.md#versions-and-recovery).
+To try a beta, choose **Preview** in **Settings › Remote Desktop › Updates** and select a version, or run
+`npm install tabby-rdp@beta` in the plugin folder. Restart Tabby after installing an update.
+See [versions and recovery](docs/settings.md#versions-and-recovery).
 
 ## Use
 
@@ -136,10 +137,11 @@ In an RDP profile tab's **…** menu, choose **RDP client** to switch that profi
 
 | Client | Availability | Capabilities |
 |---|---|---|
-| IronRDP (default) | macOS, Windows and Linux | The features above, subject to the server's capabilities |
+| IronRDP (default) | macOS, Windows and Linux | The features above, subject to the server's capabilities. The 0.7.0 preview uses IronRDP Web 0.12.0. |
 | FreeRDP | Bundled for macOS, Windows and Linux | In-tab display, keyboard/mouse, clipboard text and files/folders, scaling, resize, view only, screenshots and reconnect. Pictures, audio, shared folders, Hyper-V and H.264 are pending. No separate FreeRDP package is needed. |
 
-FreeRDP 3.34.1 is bundled as WebAssembly. Existing FreeRDP selections use it on reconnect; no separate native FreeRDP npm package is required. It uses NTLM on every platform and does not provide the previous native Windows client’s SSPI authentication or Kerberos. Sound and microphone still require IronRDP, as they did before this change.
+FreeRDP 3.34.1 is bundled as WebAssembly in the 0.7.0 preview. Existing FreeRDP selections use it on reconnect.
+It uses NTLM on every platform. SSPI and Kerberos are unavailable in the WebAssembly build.
 
 A [Windows VM comparison](test/fixtures/performance/README.md#windows-comparison-2026-11-16) found similar frame rates and input latency, with higher WASM CPU and memory use. Live Linux file transfers and real PAM appliance behavior remain unqualified. See [FreeRDP builds, licensing and capability notes](native/README.md). Both clients are included in the normal plugin installation; select one using **RDP client** above.
 
