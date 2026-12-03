@@ -100,6 +100,7 @@ export const COPY_FROM_REMOTE = 'Copy from remote desktop'
 
 interface ClipboardRecovery {
     receiving: () => boolean
+    clear?: () => void
     toast: (text: string, actions?: { label: string, run: () => void }[], hideAfter?: number) => void
 }
 
@@ -141,7 +142,8 @@ export function setUpClipboard (
         if (!recovery || !ui.saveRemoteClipboardData || !canCopy()) { return }
         try {
             await ui.saveRemoteClipboardData()
-        } catch {
+        } catch (err) {
+            if (typeof err === 'object' && err !== null && 'clipboardWriteBusy' in err && err.clipboardWriteBusy === true) { return }
             if (canCopy()) {
                 recovery.toast("Couldn't write to this computer's clipboard. You can retry the copy.", [action])
             }
@@ -157,6 +159,8 @@ export function setUpClipboard (
         ui.onClipboardRemoteUpdateCallback?.(() => {
             if (pendingCopy()) {
                 recovery.toast('A copy from the remote desktop is ready.', [action], 15000)
+            } else {
+                recovery.clear?.()
             }
         })
     }

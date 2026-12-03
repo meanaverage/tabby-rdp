@@ -88,6 +88,7 @@ function desktop (clipboard: string, own?: string) {
         state: 'connected', viewOnly: false, visible: false, key: 'rdp#10.0.0.5:3389', log: [] as string[], clipboard, clipboardCap: 'both',
         spec: { id: '10.0.0.5:3389', name: 'Win', ...own ? { clipboard: own } : {} },
         stops: 0,
+        clearClipboardToast () { },
         stopSending () { this.stops++ },
     }
 }
@@ -173,6 +174,7 @@ test('the connected desktop guards clipboard recovery and leaves a new file offe
     let finishWrite!: () => void
     const write = new Promise<void>(resolve => { finishWrite = resolve })
     let writes = 0
+    let keepNewer = false
     const ui = {
         enableFileTransfer (provider: any) {
             provider.onUploadStarted = () => { }
@@ -186,7 +188,7 @@ test('the connected desktop guards clipboard recovery and leaves a new file offe
         async saveRemoteClipboardData () {
             writes++
             await write
-            pending = false
+            pending = keepNewer
         },
     }
     let ready = () => { }
@@ -213,8 +215,9 @@ test('the connected desktop guards clipboard recovery and leaves a new file offe
         },
     }
     // Run the real connection setup and stop before sizing or connecting to a server.
+    const controller = new AbortController()
     const outcome = await svc.runConnection(pane, { key: 'rdp', label: 'Win' }, spec, session, rdp,
-        { credentials: { username: 'u', password: 'p' } }, new AbortController().signal, () => { })
+        { credentials: { username: 'u', password: 'p' } }, controller.signal, () => { })
     assert.equal(outcome.error, 'stopped after clipboard setup')
     session.state = 'connected'
 
@@ -224,16 +227,33 @@ test('the connected desktop guards clipboard recovery and leaves a new file offe
     const button = (label: string) => (session.overlay as FakeElement).querySelectorAll('button').find(el => el.textContent === label)
     assert.ok(button('Copy from remote desktop'))
     session.setViewOnly(true)
+    assert.equal(button('Copy from remote desktop'), undefined)
     assert.equal(svc.pendingClipboardCopy(pane), undefined)
     await copy()
     session.setViewOnly(false)
+    remoteCopied()
+    assert.ok(button('Copy from remote desktop'))
     config.store.remoteDesktop.clipboard = 'off'
+    const clipboardBeforeOff = session.clipboard
+    svc.applyClipboard(session)
+    assert.equal(button('Copy from remote desktop'), undefined)
     assert.equal(svc.pendingClipboardCopy(pane), undefined)
     await copy()
     assert.equal(writes, 0)
     config.store.remoteDesktop.clipboard = 'both'
-
+    session.clipboard = clipboardBeforeOff
+    remoteCopied()
+    assert.ok(button('Copy from remote desktop'))
+    pending = false
+    remoteCopied()
+    assert.equal(button('Copy from remote desktop'), undefined)
+    pending = true
+    remoteCopied()
     const retry = copy()
+    keepNewer = true
+    remoteCopied()
+    const newerRetry = button('Copy from remote desktop')
+    assert.ok(newerRetry)
     assert.equal(writes, 1)
     session.files.provider.emit('files-available', [{ name: 'example.txt', isDirectory: false }])
     const save = button('Save to Downloads')
@@ -241,8 +261,22 @@ test('the connected desktop guards clipboard recovery and leaves a new file offe
     finishWrite()
     await retry
     assert.equal(button('Save to Downloads'), save)
+    assert.equal(button('Copy from remote desktop'), newerRetry)
+    keepNewer = false
+    await copy()
     assert.equal((session.overlay as FakeElement).querySelector('.trd-clipboard-toast')?.querySelector('.trd-toast-text')?.textContent,
         "Copied to this computer's clipboard.")
+    pending = true
+    remoteCopied()
+    const captured = svc.pendingClipboardCopy(pane)
+    assert.ok(captured)
+    session.ui = { ...ui }
+    await captured()
+    assert.equal(writes, 2, 'a callback from a replaced component cannot save')
+    session.ui = ui
+    controller.abort()
+    await captured()
+    assert.equal(writes, 2, 'a callback captured before abort cannot save')
     session.endConnection(false)
     assert.equal(session.pendingClipboardCopy, undefined)
     assert.equal(session.clipboardToastTimer, undefined)

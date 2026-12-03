@@ -36,12 +36,11 @@ backend per connection).
 `driveRedirection(fs)` in iron-remote-desktop-rdp builds the extension
 and documents the `DriveFs` interface.
 ---
- crates/ironrdp-web/src/drive.rs               | 1171 +++++++++++++++++
- crates/ironrdp-web/src/lib.rs                 |    1 +
- crates/ironrdp-web/src/session.rs             |   78 +-
- .../iron-remote-desktop-rdp/src/main.ts       |   53 +
- 4 files changed, 1299 insertions(+), 4 deletions(-)
- create mode 100644 crates/ironrdp-web/src/drive.rs
+ crates/ironrdp-web/src/drive.rs                | 1171 ++++++++++++++++++++++++
+ crates/ironrdp-web/src/lib.rs                  |    1 +
+ crates/ironrdp-web/src/session.rs              |   80 +-
+ web-client/iron-remote-desktop-rdp/src/main.ts |   53 ++
+ 4 files changed, 1300 insertions(+), 5 deletions(-)
 
 diff --git a/crates/ironrdp-web/src/drive.rs b/crates/ironrdp-web/src/drive.rs
 new file mode 100644
@@ -1233,7 +1232,7 @@ index 3ac2a5b9..ada5ca98 100644
  mod h264;
  mod image;
 diff --git a/crates/ironrdp-web/src/session.rs b/crates/ironrdp-web/src/session.rs
-index 97bcc5b3..778e7aa8 100644
+index 97bcc5b3..9bf992fd 100644
 --- a/crates/ironrdp-web/src/session.rs
 +++ b/crates/ironrdp-web/src/session.rs
 @@ -8,6 +8,7 @@ use std::rc::Rc;
@@ -1364,7 +1363,12 @@ index 97bcc5b3..778e7aa8 100644
      printer_device_id: u32,
      printer_name: String,
      printer_driver_name: String,
-@@ -2114,6 +2165,7 @@ fn attach_audio_and_printer_channels(
+@@ -2109,11 +2160,11 @@ fn macos_major_version_from_user_agent(user_agent: &str) -> Option<u32> {
+         .and_then(|major| major.parse().ok())
+ }
+ 
+-
+ fn attach_audio_and_printer_channels(
      connector: &mut ClientConnector,
      audio_backend: Option<crate::audio::WasmAudioBackend>,
      printer_backend: Option<WasmPrinterBackend>,
@@ -1372,7 +1376,7 @@ index 97bcc5b3..778e7aa8 100644
      printer_device_id: u32,
      printer_name: String,
      printer_driver_name: String,
-@@ -2125,10 +2177,9 @@ fn attach_audio_and_printer_channels(
+@@ -2125,10 +2176,9 @@ fn attach_audio_and_printer_channels(
      let audio = audio_backend.is_some();
      if let Some(audio_backend) = audio_backend {
          connector.attach_static_channel(Rdpsnd::new(Box::new(audio_backend)));
@@ -1386,7 +1390,7 @@ index 97bcc5b3..778e7aa8 100644
              connector.attach_static_channel(Rdpdr::new(
                  Box::new(ironrdp::rdpdr::NoopRdpdrBackend),
                  computer_name.clone(),
-@@ -2136,6 +2187,23 @@ fn attach_audio_and_printer_channels(
+@@ -2136,6 +2186,23 @@ fn attach_audio_and_printer_channels(
          }
      }
  
@@ -1410,7 +1414,7 @@ index 97bcc5b3..778e7aa8 100644
      if let Some(printer_backend) = printer_backend {
          // Windows servers only speak on RDPDR when RDPSND is advertised too
          // (MS-RDPEFS Appendix A<1>). Without audio playback, the no-op RDPSND
-@@ -2164,6 +2232,7 @@ async fn connect(
+@@ -2164,6 +2231,7 @@ async fn connect(
          kdc_proxy_url,
          clipboard_backend,
          printer_backend,
@@ -1418,7 +1422,7 @@ index 97bcc5b3..778e7aa8 100644
          printer_device_id,
          printer_name,
          printer_driver_name,
-@@ -2191,6 +2260,7 @@ async fn connect(
+@@ -2191,6 +2259,7 @@ async fn connect(
          &mut connector,
          audio_backend,
          printer_backend,
@@ -1426,6 +1430,14 @@ index 97bcc5b3..778e7aa8 100644
          printer_device_id,
          printer_name,
          printer_driver_name,
+@@ -2625,6 +2694,7 @@ mod tests {
+             &mut connector,
+             audio.then(|| crate::audio::WasmAudioBackend::new(tx.clone())),
+             printer.then(|| WasmPrinterBackend::new(crate::printer::WasmPrinterMessageProxy::new(tx.clone()))),
++            None,
+             7,
+             "Test printer".to_owned(),
+             DEFAULT_PRINTER_DRIVER_NAME.to_owned(),
 diff --git a/web-client/iron-remote-desktop-rdp/src/main.ts b/web-client/iron-remote-desktop-rdp/src/main.ts
 index 6a12b02c..a01cc540 100644
 --- a/web-client/iron-remote-desktop-rdp/src/main.ts

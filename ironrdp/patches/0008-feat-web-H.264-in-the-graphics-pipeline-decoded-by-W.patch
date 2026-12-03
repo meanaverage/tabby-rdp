@@ -49,27 +49,21 @@ frame that doesn't come out within `stallMs`, fails it, which ends the
 session with an error: the application can reconnect without H.264.
 `h264Supported()` asks VideoDecoder.isConfigSupported first.
 ---
- crates/ironrdp-egfx/README.md                 |  11 +
- crates/ironrdp-egfx/src/client.rs             | 406 ++++++++++++-
- crates/ironrdp-egfx/src/h264.rs               | 500 +++++++++++++++++
- crates/ironrdp-egfx/src/lib.rs                |   1 +
- crates/ironrdp-session/src/active_stage.rs    |  57 +-
- .../tests/egfx/external_h264.rs               | 531 ++++++++++++++++++
- .../ironrdp-testsuite-core/tests/egfx/h264.rs | 158 ++++++
- .../ironrdp-testsuite-core/tests/egfx/mod.rs  |   2 +
- crates/ironrdp-web/src/h264.rs                |  97 ++++
- crates/ironrdp-web/src/lib.rs                 |   1 +
- crates/ironrdp-web/src/session.rs             | 107 +++-
- .../src/H264Decoder.test.ts                   | 314 +++++++++++
- .../src/H264Decoder.ts                        | 412 ++++++++++++++
- .../iron-remote-desktop-rdp/src/main.ts       |  13 +
- 14 files changed, 2585 insertions(+), 25 deletions(-)
- create mode 100644 crates/ironrdp-egfx/src/h264.rs
- create mode 100644 crates/ironrdp-testsuite-core/tests/egfx/external_h264.rs
- create mode 100644 crates/ironrdp-testsuite-core/tests/egfx/h264.rs
- create mode 100644 crates/ironrdp-web/src/h264.rs
- create mode 100644 web-client/iron-remote-desktop-rdp/src/H264Decoder.test.ts
- create mode 100644 web-client/iron-remote-desktop-rdp/src/H264Decoder.ts
+ crates/ironrdp-egfx/README.md                      |  11 +
+ crates/ironrdp-egfx/src/client.rs                  | 406 +++++++++++++++-
+ crates/ironrdp-egfx/src/h264.rs                    | 500 +++++++++++++++++++
+ crates/ironrdp-egfx/src/lib.rs                     |   1 +
+ crates/ironrdp-session/src/active_stage.rs         |  57 ++-
+ .../tests/egfx/external_h264.rs                    | 531 +++++++++++++++++++++
+ crates/ironrdp-testsuite-core/tests/egfx/h264.rs   | 158 ++++++
+ crates/ironrdp-testsuite-core/tests/egfx/mod.rs    |   2 +
+ crates/ironrdp-web/src/h264.rs                     |  97 ++++
+ crates/ironrdp-web/src/lib.rs                      |   1 +
+ crates/ironrdp-web/src/session.rs                  | 105 +++-
+ .../src/H264Decoder.test.ts                        | 314 ++++++++++++
+ .../iron-remote-desktop-rdp/src/H264Decoder.ts     | 412 ++++++++++++++++
+ web-client/iron-remote-desktop-rdp/src/main.ts     |  13 +
+ 14 files changed, 2584 insertions(+), 24 deletions(-)
 
 diff --git a/crates/ironrdp-egfx/README.md b/crates/ironrdp-egfx/README.md
 index 2145e61b..d99bbd7f 100644
@@ -2004,7 +1998,7 @@ index 6bb2bbf1..3ac2a5b9 100644
  mod input;
  mod network_client;
 diff --git a/crates/ironrdp-web/src/session.rs b/crates/ironrdp-web/src/session.rs
-index c49322fc..97bcc5b3 100644
+index 4eab6379..97bcc5b3 100644
 --- a/crates/ironrdp-web/src/session.rs
 +++ b/crates/ironrdp-web/src/session.rs
 @@ -41,7 +41,7 @@ use ironrdp::rdpsnd::client::{NoopRdpsndBackend, Rdpsnd};
@@ -2147,12 +2141,10 @@ index c49322fc..97bcc5b3 100644
  
  fn attach_audio_and_printer_channels(
      connector: &mut ClientConnector,
-@@ -2136,7 +2172,8 @@ async fn connect(
-         audio_backend,
+@@ -2137,6 +2173,7 @@ async fn connect(
          audio_input_listener,
          camera_channels,
--        legacy_graphics,
-+        use_graphics_pipeline,
+         use_graphics_pipeline,
 +        use_h264,
      }: ConnectParams,
  ) -> Result<(connector::ConnectionResult, WebSocket), IronError> {

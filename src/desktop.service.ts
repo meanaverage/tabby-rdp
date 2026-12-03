@@ -545,6 +545,7 @@ export class DesktopSession {
 
     setViewOnly (viewOnly: boolean): void {
         this.viewOnly = viewOnly
+        if (viewOnly) { this.clearClipboardToast() }
         this.ui?.setReadOnly?.(viewOnly)
         this.pauseClipboard()
         this.overlay.classList.toggle('trd-view-only-on', viewOnly)
@@ -711,7 +712,7 @@ export class DesktopSession {
         }
     }
 
-    private clearClipboardToast (): void {
+    clearClipboardToast (): void {
         clearTimeout(this.clipboardToastTimer)
         this.clipboardToastTimer = undefined
         this.clipboardToast?.remove()
@@ -2786,6 +2787,7 @@ export class RemoteDesktopService {
         // Narrowed first: taking the offered files back ends a paste of them, whose hook would start the reading
         // again if the connection still let this computer's clipboard go (see setUpClipboard).
         session.clipboard = narrowed
+        if (narrowed === 'off') { session.clearClipboardToast() }
         if (!clipboardWays(narrowed).toRemote) {
             session.stopSending?.()
             session.files?.revoke()
@@ -4583,6 +4585,7 @@ export class RemoteDesktopService {
             const clipboard = setUpClipboard(ui, session.files.provider, this.settingsFor(session).clipboard,
                 () => this.clipboardWaysOf(session).toRemote, {
                     receiving: () => alive() && session.ui === ui && !session.viewOnly && this.clipboardWaysOf(session).fromRemote,
+                    clear: () => { if (alive() && session.ui === ui) { session.clearClipboardToast() } },
                     toast: (text, actions, hideAfter) => session.showClipboardToast(text, actions, hideAfter),
                 })
             session.pendingClipboardCopy = clipboard.pendingCopy

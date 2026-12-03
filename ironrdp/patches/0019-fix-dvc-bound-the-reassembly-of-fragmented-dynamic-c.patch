@@ -18,16 +18,16 @@ on its first fragment. Reassembly grows its buffer fallibly, up to the
 declared size, and frees it when a message is dropped. The capture
 replayer takes messages as long as the live channels do.
 ---
- crates/ironrdp-capture-replay/src/routing.rs  |  28 ++-
- crates/ironrdp-displaycontrol/src/client.rs   |   8 +
- crates/ironrdp-dvc/src/client.rs              |  41 +++-
- crates/ironrdp-dvc/src/complete_data.rs       |  54 +++++-
- crates/ironrdp-dvc/src/lib.rs                 |  17 +-
- crates/ironrdp-dvc/src/server.rs              |   2 +-
- crates/ironrdp-egfx/src/client.rs             |  10 +
- crates/ironrdp-rdpeai/src/client.rs           |   9 +
- .../tests/dvc/client.rs                       | 181 +++++++++++++++++-
- 9 files changed, 332 insertions(+), 18 deletions(-)
+ crates/ironrdp-capture-replay/src/routing.rs      |  28 +++-
+ crates/ironrdp-displaycontrol/src/client.rs       |   8 +
+ crates/ironrdp-dvc/src/client.rs                  |  41 ++++-
+ crates/ironrdp-dvc/src/complete_data.rs           |  54 ++++++-
+ crates/ironrdp-dvc/src/lib.rs                     |  17 +-
+ crates/ironrdp-dvc/src/server.rs                  |  13 +-
+ crates/ironrdp-egfx/src/client.rs                 |  10 ++
+ crates/ironrdp-rdpeai/src/client.rs               |   9 ++
+ crates/ironrdp-testsuite-core/tests/dvc/client.rs | 181 +++++++++++++++++++++-
+ 9 files changed, 341 insertions(+), 20 deletions(-)
 
 diff --git a/crates/ironrdp-capture-replay/src/routing.rs b/crates/ironrdp-capture-replay/src/routing.rs
 index 80fc9cc1..7af8235c 100644
@@ -351,18 +351,42 @@ index 11229a09..4b40e6b1 100644
  
      /// Returns any messages that should be sent immediately
 diff --git a/crates/ironrdp-dvc/src/server.rs b/crates/ironrdp-dvc/src/server.rs
-index 5bb934c1..698a932d 100644
+index 5bb934c1..cf269dd4 100644
 --- a/crates/ironrdp-dvc/src/server.rs
 +++ b/crates/ironrdp-dvc/src/server.rs
-@@ -492,7 +492,7 @@ impl DrdynvcServer {
+@@ -492,7 +492,11 @@ impl DrdynvcServer {
              }
          }
          let mut resp = Vec::new();
 -        if let Some(complete) = c.complete_data.process_data(data).map_err(|e| decode_err!(e))? {
-+        if let Some(complete) = c.complete_data.process_data(data, usize::MAX).map_err(|e| decode_err!(e))? {
++        if let Some(complete) = c
++            .complete_data
++            .process_data(data, usize::MAX)
++            .map_err(|e| decode_err!(e))?
++        {
              if max_message_size.is_some_and(|max_message_size| max_message_size < complete.len()) {
                  return Ok(self.close_for_message_limit(channel_id, complete.len()));
              }
+@@ -567,14 +571,17 @@ impl SvcProcessor for DrdynvcServer {
+     /// The room above the dynamic channel limit, the largest static channel chunk, lets a message sent unfragmented,
+     /// against the specification, reach [`Self::process`] and close only its channel, as it does for a client that
+     /// fragments its messages at that chunk length instead of at 1,600 bytes.
+-    /// Without a dynamic channel limit, applies the default DRDYNVC cap.
++    /// Without a dynamic channel limit, a static channel set can supply its own cap.
+     ///
+     /// [2.2.3.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpedyc/69377767-56a6-4ab8-996b-7758676e9261
+     /// [2.2.3.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpedyc/15b59886-db44-47f1-8da3-47c8fcd82803
+     fn max_message_size(&self) -> Option<usize> {
+         self.max_message_size
+             .map(|max_message_size| max_message_size.saturating_add(MAX_CHANNEL_CHUNK_LENGTH))
+-            .or(Some(crate::MAX_DRDYNVC_MESSAGE_SIZE))
++    }
++
++    fn default_max_message_size(&self) -> usize {
++        crate::MAX_DRDYNVC_MESSAGE_SIZE
+     }
+ 
+     fn start(&mut self) -> PduResult<Vec<SvcMessage>> {
 diff --git a/crates/ironrdp-egfx/src/client.rs b/crates/ironrdp-egfx/src/client.rs
 index 98ec716f..a6e02e21 100644
 --- a/crates/ironrdp-egfx/src/client.rs
