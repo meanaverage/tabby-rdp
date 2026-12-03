@@ -44,8 +44,9 @@ For a terminal installation, run `npm install tabby-rdp` in Tabby's plugin folde
 
 <a id="versions-and-recovery"></a>
 
-To try a beta, choose **Preview** in **Settings › Remote Desktop › Updates** and select a version, or run
-`npm install tabby-rdp@beta` in the plugin folder. Restart Tabby after installing an update.
+To try preview releases, choose **Preview** in **Settings › Remote Desktop › Updates**. This channel also offers
+stable releases. When a beta is tagged on npm, you can install it with `npm install tabby-rdp@beta` in the plugin
+folder. Restart Tabby after installing an update.
 See [versions and recovery](docs/settings.md#versions-and-recovery).
 
 ## Use

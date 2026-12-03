@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.7.0
+
+- Update the FreeRDP WebSocket transport dependency from `ws` 8.22.1 to 8.23.0. The update fixes a denial of service in which automatic Pong responses could exhaust process memory. [CVE-2026-140009](https://github.com/advisories/GHSA-37g9-w4hg-h9qr)
+- Bundle FreeRDP and WinPR 3.34.1, IronRDP web component 0.12.0 and RDP backend 0.8.0.
+- IronRDP can receive clipboard updates when local read permission is denied and resume sending when permission returns. Failed remote copies can be retried. Switching panes or reconnecting preserves copy order and prevents clipboard contents from reaching the wrong desktop.
+
 ## 0.7.0-beta.1
 
 **Changed**

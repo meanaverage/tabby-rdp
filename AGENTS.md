@@ -4,7 +4,7 @@ Read [CONTRIBUTING.md](CONTRIBUTING.md) for implementation, validation and relea
 
 ## Branches, PRs and test builds
 
-- The active development branch is **`0.7.0`**, for package version **`0.7.0-beta.1`** (unreleased). All follow-up changes,
+- The active development branch is **`0.7.0`**, for package version **`0.7.0`**. All follow-up changes,
   including documentation and agent instructions, belong there. Stable `0.6.4` is released.
 - Start feature/fix branches from the `0.7.0` development branch and target their PRs there. A separately authorized stable release-integration PR alone targets `main`.
   Use one PR for a cohesive change and its tests, documentation and packaging. Check an existing checkout's base
