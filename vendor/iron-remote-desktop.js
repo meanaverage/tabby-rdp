@@ -3681,10 +3681,11 @@ function zs(t) {
     pending: /* @__PURE__ */ new Map()
   }, gi.set(t, e)), e;
 }
-function H(t) {
+function H(t, e = false) {
   throw {
     kind: () => sr.General,
-    backtrace: () => t
+    backtrace: () => t,
+    clipboardWriteBusy: e
   };
 }
 class Is {
@@ -3759,7 +3760,7 @@ class Is {
     this.monitoringGeneration++, this.monitoringActive = false, (_a2 = this.resumeOnGrant) == null ? void 0 : _a2.abort(), this.resumeOnGrant = void 0, clearTimeout(this.monitorTimer), this.monitorTimer = void 0, this.clearRemoteCopy(), this.lastSentObserved = null, this.lastSentClipboardData = null, this.lastClipboardMonitorLoopError = null, this.offeredLatest = false, this.withdrawn = false;
   }
   clearRemoteCopy() {
-    this.remoteCopyRevision++, this.shared.pending.delete(this), this.clipboardDataToSave = null;
+    this.remoteCopyRevision++, this.shared.pending.delete(this), this.clipboardDataToSave !== null && (this.clipboardDataToSave = null, this.remoteDesktopService.emitClipboardRemoteUpdateEvent());
   }
   hasRemoteClipboardData() {
     return this.clipboardDataToSave !== null;
@@ -3805,7 +3806,7 @@ class Is {
   // Returns the result of the operation. On failure, it additionally raises an error session event.
   async saveRemoteClipboardData() {
     const e = this.clipboardDataToSave;
-    e === null && H("The server did not send the clipboard data."), this.shared.writing && H("A clipboard write is in progress.");
+    e === null && H("The server did not send the clipboard data."), this.shared.writing && H("A clipboard write is in progress.", true);
     try {
       await this.writeRemoteCopy(e);
     } catch (i) {
@@ -3976,11 +3977,11 @@ class Is {
   }
   // This callback is required to update client clipboard state when remote side has changed.
   onRemoteClipboardChangedManualMode(e) {
-    this.serverCopied() || this.offerRemoteCopy(e);
+    this.serverCopied() || e.isEmpty() || this.offerRemoteCopy(e);
   }
   // This callback is required to update client clipboard state when remote side has changed.
   onRemoteClipboardChangedAutoMode(e) {
-    this.serverCopied() || (this.shared.pending.set(this, {
+    this.serverCopied() || e.isEmpty() || (this.shared.pending.set(this, {
       data: e,
       expected: this.shared.observed,
       waitingForWrite: this.shared.writing ? this.shared.writeRevision : void 0,

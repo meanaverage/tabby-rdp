@@ -186,6 +186,7 @@ const browser = {
     writes: [] as Record<string, Blob>[],
     /** While set, a read of the clipboard waits for this (the browser can take its time). */
     gate: null as Promise<void> | null,
+    writeGate: null as Promise<void> | null,
     reset () {
         this.local = 'copied here'
         this.focused = true
@@ -194,6 +195,7 @@ const browser = {
         this.writeDenied = false
         this.writes = []
         this.gate = null
+        this.writeGate = null
     },
 }
 
@@ -220,6 +222,7 @@ const component = (() => {
             },
             write: async (items: { record: Record<string, Blob> }[]) => {
                 if (browser.writeDenied) { throw new DOMException('Write denied', 'NotAllowedError') }
+                await browser.writeGate
                 browser.writes.push(items[0].record)
             },
         },
@@ -348,11 +351,39 @@ test('a denied read still allows remote writes and a denied write offers the Tab
         const action = c.notices.at(-1)?.actions[0]
         assert.equal(action?.label, 'Copy from remote desktop')
         await action!.run()
+        assert.equal(c.notices.at(-1)?.text, "Couldn't write to this computer's clipboard. You can retry the copy.")
         assert.ok(c.set.pendingCopy(), 'retry remains available in the menu after a denied click')
         browser.writeDenied = false
         await c.set.pendingCopy()()
         assert.equal(await browser.writes[1]?.['text/plain']?.text(), 'retry this exact copy')
         assert.equal(c.set.pendingCopy(), undefined)
+    } finally {
+        c.close()
+    }
+})
+
+test('a busy clipboard save leaves the retry notice in place without reporting a write failure', async () => {
+    const c = await connect('fromRemote')
+    try {
+        browser.writeDenied = true
+        c.remoteCopies('retry this copy')
+        await sleep(20)
+        const copy = c.set.pendingCopy()
+        assert.ok(copy)
+        const before = c.notices.at(-1)
+        browser.writeDenied = false
+        let release!: () => void
+        browser.writeGate = new Promise<void>(resolve => { release = resolve })
+        const saving = copy()
+        try {
+            await copy()
+            assert.equal(c.notices.at(-1), before)
+            assert.equal(browser.writes.length, 0)
+        } finally {
+            release()
+            await saving
+        }
+        assert.equal(browser.writes.length, 1)
     } finally {
         c.close()
     }

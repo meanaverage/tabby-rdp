@@ -29,17 +29,15 @@ backend accepts.
 
 [MS-RDPEAI]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpeai/
 ---
- Cargo.lock                                    |   1 +
- .../tests/rdpeai/client.rs                    | 113 ++++-
- crates/ironrdp-web/Cargo.toml                 |   1 +
- crates/ironrdp-web/src/audio_input.rs         | 424 ++++++++++++++++++
- crates/ironrdp-web/src/lib.rs                 |   1 +
- crates/ironrdp-web/src/session.rs             |  52 +++
- .../src/audioInput.test.ts                    |  48 ++
- .../iron-remote-desktop-rdp/src/main.ts       |  23 +
+ Cargo.lock                                         |   1 +
+ .../ironrdp-testsuite-core/tests/rdpeai/client.rs  | 113 +++++-
+ crates/ironrdp-web/Cargo.toml                      |   1 +
+ crates/ironrdp-web/src/audio_input.rs              | 424 +++++++++++++++++++++
+ crates/ironrdp-web/src/lib.rs                      |   1 +
+ crates/ironrdp-web/src/session.rs                  |  52 +++
+ .../iron-remote-desktop-rdp/src/audioInput.test.ts |  48 +++
+ web-client/iron-remote-desktop-rdp/src/main.ts     |  23 ++
  8 files changed, 662 insertions(+), 1 deletion(-)
- create mode 100644 crates/ironrdp-web/src/audio_input.rs
- create mode 100644 web-client/iron-remote-desktop-rdp/src/audioInput.test.ts
 
 diff --git a/Cargo.lock b/Cargo.lock
 index 45ac11a9..98ce8b08 100644
@@ -636,7 +634,7 @@ index 495de215..6bb2bbf1 100644
  mod canvas;
  mod clipboard;
 diff --git a/crates/ironrdp-web/src/session.rs b/crates/ironrdp-web/src/session.rs
-index a0314a6e..c49322fc 100644
+index 07dbba54..4eab6379 100644
 --- a/crates/ironrdp-web/src/session.rs
 +++ b/crates/ironrdp-web/src/session.rs
 @@ -100,6 +100,7 @@ struct SessionBuilderInner {
@@ -777,7 +775,7 @@ index a0314a6e..c49322fc 100644
          audio_backend,
 +        audio_input_listener,
          camera_channels,
-         legacy_graphics,
+         use_graphics_pipeline,
      }: ConnectParams,
 @@ -2126,6 +2175,9 @@ async fn connect(
      if let Some((enumeration, device)) = camera_channels {

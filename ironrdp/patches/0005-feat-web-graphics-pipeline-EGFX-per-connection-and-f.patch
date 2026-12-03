@@ -15,12 +15,12 @@ rather than a deactivation-reactivation sequence. The session now resizes
 the canvas to the new surface and fires the canvas-resized callback, so
 live resize works against them.
 ---
- crates/ironrdp-web/src/session.rs             | 38 +++++++++++++++----
- .../iron-remote-desktop-rdp/src/main.ts       |  5 +++
- 2 files changed, 35 insertions(+), 8 deletions(-)
+ crates/ironrdp-web/src/session.rs              | 40 ++++++++++++++++++++------
+ web-client/iron-remote-desktop-rdp/src/main.ts |  5 ++++
+ 2 files changed, 36 insertions(+), 9 deletions(-)
 
 diff --git a/crates/ironrdp-web/src/session.rs b/crates/ironrdp-web/src/session.rs
-index abb7f102..a0314a6e 100644
+index abb7f102..07dbba54 100644
 --- a/crates/ironrdp-web/src/session.rs
 +++ b/crates/ironrdp-web/src/session.rs
 @@ -81,6 +81,7 @@ struct SessionBuilderInner {
@@ -138,6 +138,15 @@ index abb7f102..a0314a6e 100644
  }
  
  fn default_printer_driver_name() -> String {
+@@ -2075,7 +2087,7 @@ async fn connect(
+         use_display_control,
+         audio_backend,
+         camera_channels,
+-        legacy_graphics,
++        use_graphics_pipeline,
+     }: ConnectParams,
+ ) -> Result<(connector::ConnectionResult, WebSocket), IronError> {
+     let mut framed = ironrdp_futures::LocalFuturesFramed::new(ws);
 @@ -2100,7 +2112,7 @@ async fn connect(
      );
  

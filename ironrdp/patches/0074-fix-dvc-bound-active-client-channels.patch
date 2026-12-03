@@ -5,11 +5,26 @@ Subject: [PATCH] fix(dvc): bound active client channels and their compression
  histories
 
 ---
- crates/ironrdp-dvc/src/client.rs | 31 +++++++++++++++++++++++++++++++
- 1 file changed, 31 insertions(+)
+ crates/ironrdp-dvc/README.md                      |  2 +-
+ crates/ironrdp-dvc/src/client.rs                  | 49 +++++++++++--
+ crates/ironrdp-dvc/tests/transport_limits.rs      | 87 ++++++++++++++++++++++-
+ crates/ironrdp-testsuite-core/tests/dvc/server.rs | 12 +++-
+ 4 files changed, 141 insertions(+), 9 deletions(-)
 
+diff --git a/crates/ironrdp-dvc/README.md b/crates/ironrdp-dvc/README.md
+index a75234ba..737de6ce 100644
+--- a/crates/ironrdp-dvc/README.md
++++ b/crates/ironrdp-dvc/README.md
+@@ -7,6 +7,6 @@ This crate is part of the [IronRDP] project.
+ Configure `DrdynvcClient::with_max_transport_message_size` before wrapping the client in a static virtual channel to bound inbound carrier reassembly.
+ The limit also applies when processing an unframed carrier directly.
+ It excludes the SVC header and is independent of each dynamic processor's `DvcProcessor::max_message_size` limit, since one dynamic message can span multiple carriers.
+-Both limits default to unlimited and are local resource policies, not negotiated protocol values.
++Without an explicit carrier limit, the client uses the static channel set’s limit or a 1 MiB default. Dynamic messages default to 64 MiB. These are local resource policies.
+ 
+ [IronRDP]: https://github.com/Devolutions/IronRDP
 diff --git a/crates/ironrdp-dvc/src/client.rs b/crates/ironrdp-dvc/src/client.rs
-index 70662344..2d27b18b 100644
+index 70662344..ade211b9 100644
 --- a/crates/ironrdp-dvc/src/client.rs
 +++ b/crates/ironrdp-dvc/src/client.rs
 @@ -146,6 +146,9 @@ impl DynamicVirtualChannel {
@@ -22,7 +37,54 @@ index 70662344..2d27b18b 100644
  /// Recent channels the client closed or declined, remembered to tolerate data the server sent before it saw
  /// the close or the decline.
  const MAX_CLIENT_CLOSED_CHANNELS: usize = 64;
-@@ -877,6 +880,10 @@ impl DynamicChannelSet {
+@@ -156,6 +159,7 @@ const MAX_CLIENT_CLOSED_CHANNELS: usize = 64;
+ pub struct DrdynvcClient {
+     dynamic_channels: DynamicChannelSet,
+     max_transport_message_size: Option<usize>,
++    effective_transport_message_size: usize,
+     /// Indicates whether the capability request/response handshake has been completed.
+     cap_handshake_done: bool,
+     available_tunnels: BTreeSet<SoftSyncTunnelType>,
+@@ -187,7 +191,8 @@ impl DrdynvcClient {
+     pub fn new() -> Self {
+         Self {
+             dynamic_channels: DynamicChannelSet::new(),
+-            max_transport_message_size: Some(crate::MAX_DRDYNVC_MESSAGE_SIZE),
++            max_transport_message_size: None,
++            effective_transport_message_size: crate::MAX_DRDYNVC_MESSAGE_SIZE,
+             cap_handshake_done: false,
+             available_tunnels: BTreeSet::new(),
+             tunnel_channels: BTreeMap::new(),
+@@ -205,6 +210,7 @@ impl DrdynvcClient {
+     #[must_use]
+     pub fn with_max_transport_message_size(mut self, max_message_size: usize) -> Self {
+         self.max_transport_message_size = Some(max_message_size);
++        self.effective_transport_message_size = max_message_size;
+         self
+     }
+ 
+@@ -731,11 +737,16 @@ impl SvcProcessor for DrdynvcClient {
+         self.max_transport_message_size
+     }
+ 
++    fn default_max_message_size(&self) -> usize {
++        crate::MAX_DRDYNVC_MESSAGE_SIZE
++    }
++
++    fn on_message_size_limit(&mut self, limit: usize) {
++        self.effective_transport_message_size = limit;
++    }
++
+     fn process(&mut self, payload: &[u8]) -> PduResult<Vec<SvcMessage>> {
+-        if self
+-            .max_transport_message_size
+-            .is_some_and(|limit| limit < payload.len())
+-        {
++        if payload.len() > self.effective_transport_message_size {
+             return Err(pdu_other_err!(
+                 "DRDYNVC carrier message exceeds configured maximum size"
+             ));
+@@ -877,6 +888,10 @@ impl DynamicChannelSet {
              return Err(pdu_other_err!("dynamic channel ID is already attached"));
          }
  
@@ -33,7 +95,7 @@ index 70662344..2d27b18b 100644
          let mut channel = DynamicVirtualChannel::from_boxed(channel);
          let _messages = channel.start(channel_id)?;
          self.max_pending_size = self
-@@ -891,6 +898,10 @@ impl DynamicChannelSet {
+@@ -891,6 +906,10 @@ impl DynamicChannelSet {
          name: &DynamicChannelName,
          channel_id: DynamicChannelId,
      ) -> Option<&mut DynamicVirtualChannel> {
@@ -44,7 +106,7 @@ index 70662344..2d27b18b 100644
          let entry = self.listeners.get_mut(name)?;
          let dvc = match entry.listener.create(channel_id) {
              Some(processor) => DynamicVirtualChannel::from_boxed(processor),
-@@ -1034,6 +1045,26 @@ mod tests {
+@@ -1034,6 +1053,26 @@ mod tests {
          assert!(client.has_registered_dvc::<TestDvc>());
      }
  
@@ -71,3 +133,146 @@ index 70662344..2d27b18b 100644
      #[test]
      fn consumed_typed_listener_is_not_registered() {
          let mut channels = DynamicChannelSet::new();
+diff --git a/crates/ironrdp-dvc/tests/transport_limits.rs b/crates/ironrdp-dvc/tests/transport_limits.rs
+index 32685522..2389e4e1 100644
+--- a/crates/ironrdp-dvc/tests/transport_limits.rs
++++ b/crates/ironrdp-dvc/tests/transport_limits.rs
+@@ -6,7 +6,7 @@ use ironrdp_core::{DecodeError, DecodeErrorKind, encode_vec};
+ use ironrdp_dvc::pdu::{DataFirstPdu, DataPdu, DrdynvcDataPdu};
+ use ironrdp_dvc::{DrdynvcClient, DvcClientProcessor, DvcMessage, DvcProcessor};
+ use ironrdp_pdu::{PduError, PduErrorKind, PduResult};
+-use ironrdp_svc::{SvcMessage, SvcProcessor as _};
++use ironrdp_svc::{StaticChannelSet, StaticVirtualChannel, SvcMessage, SvcProcessor as _};
+ use tracing as _;
+ 
+ type Messages = Arc<Mutex<Vec<(u32, Vec<u8>)>>>;
+@@ -80,8 +80,10 @@ fn assert_carrier_error(error: &PduError) {
+ 
+ #[test]
+ fn transport_limit_getter_preserves_default_and_builder_values() {
++    // DRDYNVC messages carry one DVC PDU each, which peers fit in a static channel chunk: 1 MiB by default.
+     assert_eq!(DrdynvcClient::new().max_message_size(), None);
+-    assert_eq!(DrdynvcClient::default().max_message_size(), None);
++    assert_eq!(DrdynvcClient::default().default_max_message_size(), 1024 * 1024);
++    assert_carrier_error(&DrdynvcClient::new().process(&vec![0; 1024 * 1024 + 1]).unwrap_err());
+     for limit in [0, 1, 6, usize::MAX] {
+         let client = DrdynvcClient::new().with_max_transport_message_size(limit);
+         assert_eq!(client.max_message_size(), Some(limit));
+@@ -97,6 +99,87 @@ fn transport_limit_getter_preserves_default_and_builder_values() {
+     assert_eq!(*messages.lock().expect("message lock"), [(7, vec![1, 2, 3, 4])]);
+ }
+ 
++fn static_carrier(channel: &mut StaticVirtualChannel, body_len: usize) -> PduResult<Vec<SvcMessage>> {
++    let data = DrdynvcDataPdu::Data(DataPdu::new(7, vec![1; body_len - 2]));
++    let body = encode_vec(&data).unwrap();
++    assert_eq!(body.len(), body_len);
++    let mut frame = u32::try_from(body_len).unwrap().to_le_bytes().to_vec();
++    frame.extend_from_slice(&3_u32.to_le_bytes()); // FIRST | LAST
++    frame.extend(body);
++    channel.process(&frame)
++}
++
++#[test]
++fn client_carriers_follow_the_static_set_unless_explicitly_configured() {
++    let mut set = StaticChannelSet::new();
++    let (default_client, _) = client(None, None);
++    set.insert(default_client);
++    for limit in [8, 1024 * 1024 + 8] {
++        set.set_max_message_size(limit);
++        let channel = set.get_by_type_mut::<DrdynvcClient>().unwrap();
++        static_carrier(channel, limit).expect("set cap applies to reassembly and the unframed carrier");
++        let error = static_carrier(channel, limit + 1).expect_err("set cap");
++        assert!(format!("{error:?}").contains("static channel message exceeds configured maximum size"));
++    }
++
++    let (explicit, _) = client(Some(12), None);
++    set.set_max_message_size(8);
++    set.insert(explicit);
++    let channel = set.get_by_type_mut::<DrdynvcClient>().unwrap();
++    static_carrier(channel, 12).expect("explicit cap takes precedence");
++    assert!(static_carrier(channel, 13).is_err());
++}
++
++#[test]
++fn unframed_client_inherits_the_static_set_limit() {
++    let (client, messages) = client(None, None);
++    let mut set = StaticChannelSet::new();
++    set.insert(client);
++    set.set_max_message_size(8);
++    let client = set
++        .get_by_type_mut::<DrdynvcClient>()
++        .unwrap()
++        .channel_processor_downcast_mut::<DrdynvcClient>()
++        .unwrap();
++
++    let carrier = |bytes| encode_vec(&DrdynvcDataPdu::Data(DataPdu::new(7, bytes))).unwrap();
++    let exact = carrier(vec![1; 6]);
++    let over = carrier(vec![2; 7]);
++    assert_eq!((exact.len(), over.len()), (8, 9));
++    client.process(&exact).expect("exact carrier limit");
++    assert_carrier_error(&client.process(&over).expect_err("exceeds inherited limit"));
++    assert_eq!(*messages.lock().expect("message lock"), [(7, vec![1; 6])]);
++}
++
++#[test]
++fn client_inherits_the_preconfigured_static_set_limit_on_insert() {
++    let (framed, _) = client(None, None);
++    let mut framed_set = StaticChannelSet::new();
++    framed_set.set_max_message_size(8);
++    framed_set.insert(framed);
++    let channel = framed_set.get_by_type_mut::<DrdynvcClient>().unwrap();
++    static_carrier(channel, 8).expect("exact framed carrier limit");
++    let error = static_carrier(channel, 9).expect_err("exceeds framed carrier limit");
++    assert!(format!("{error:?}").contains("static channel message exceeds configured maximum size"));
++
++    let (client, messages) = client(None, None);
++    let mut set = StaticChannelSet::new();
++    set.set_max_message_size(8);
++    set.insert(client);
++    let client = set
++        .get_by_type_mut::<DrdynvcClient>()
++        .unwrap()
++        .channel_processor_downcast_mut::<DrdynvcClient>()
++        .unwrap();
++    let carrier = |bytes| encode_vec(&DrdynvcDataPdu::Data(DataPdu::new(7, bytes))).unwrap();
++    let exact = carrier(vec![1; 6]);
++    let over = carrier(vec![2; 7]);
++    assert_eq!((exact.len(), over.len()), (8, 9));
++    client.process(&exact).expect("exact inherited carrier limit");
++    assert_carrier_error(&client.process(&over).expect_err("exceeds inherited limit"));
++    assert_eq!(*messages.lock().expect("message lock"), [(7, vec![1; 6])]);
++}
++
+ #[test]
+ fn direct_carrier_limit_checks_before_decode_and_recovers() {
+     let (mut client, messages) = client(Some(6), Some(8));
+diff --git a/crates/ironrdp-testsuite-core/tests/dvc/server.rs b/crates/ironrdp-testsuite-core/tests/dvc/server.rs
+index e9165c60..1a51c04f 100644
+--- a/crates/ironrdp-testsuite-core/tests/dvc/server.rs
++++ b/crates/ironrdp-testsuite-core/tests/dvc/server.rs
+@@ -2,7 +2,7 @@ use ironrdp_core::{encode_vec, impl_as_any};
+ use ironrdp_dvc::ironrdp_pdu::PduResult;
+ use ironrdp_dvc::ironrdp_pdu::rdp::vc::ChannelControlFlags;
+ use ironrdp_dvc::{DrdynvcServer, DvcMessage, DvcProcessor, DvcServerProcessor};
+-use ironrdp_svc::{MAX_CHANNEL_CHUNK_LENGTH, StaticChannelSet, SvcProcessor as _};
++use ironrdp_svc::{MAX_CHANNEL_CHUNK_LENGTH, StaticChannelSet, StaticVirtualChannel, SvcProcessor as _};
+ use rstest::rstest;
+ 
+ use super::*;
+@@ -354,6 +354,16 @@ fn a_full_size_pdu_passes_a_static_channel_bounded_below_it() {
+     );
+ }
+ 
++#[test]
++fn standalone_drdynvc_server_uses_its_carrier_default() {
++    let mut svc = StaticVirtualChannel::new(DrdynvcServer::new());
++    svc.process(&first_chunk(1024 * 1024)).expect("default carrier bound");
++    let error = svc
++        .process(&first_chunk(1024 * 1024 + 1))
++        .expect_err("over the carrier bound");
++    assert!(format!("{error:?}").contains("static channel message exceeds configured maximum size"));
++}
++
+ #[rstest]
+ // oracle: mutant leaving the DRDYNVC static channel unbounded without a dynamic channel limit, which lets a client make
+ // it keep a declared 4 GiB under a static channel set's limit.

@@ -5,11 +5,11 @@ Subject: [PATCH] fix(graphics): tighten progressive history and report grid
  and pointer allocation failures
 
 ---
- crates/ironrdp-graphics/src/pointer.rs        | 15 +++++++++--
- crates/ironrdp-graphics/src/progressive.rs    | 16 +++++++++---
- crates/ironrdp-session/src/fast_path.rs       |  1 +
- .../ironrdp-testsuite-core/tests/peak_heap.rs | 25 +++++++++++++++++++
- 4 files changed, 51 insertions(+), 6 deletions(-)
+ crates/ironrdp-graphics/src/pointer.rs           | 15 +++++++++++--
+ crates/ironrdp-graphics/src/progressive.rs       | 28 +++++++++++-------------
+ crates/ironrdp-session/src/fast_path.rs          |  1 +
+ crates/ironrdp-testsuite-core/tests/peak_heap.rs | 25 +++++++++++++++++++++
+ 4 files changed, 52 insertions(+), 17 deletions(-)
 
 diff --git a/crates/ironrdp-graphics/src/pointer.rs b/crates/ironrdp-graphics/src/pointer.rs
 index c1ea3cb0..d9b7dfe7 100644
@@ -68,7 +68,7 @@ index c1ea3cb0..d9b7dfe7 100644
          for row_idx in 0..data.height {
              // For non-monochrome cursors we read strides from bottom to top
 diff --git a/crates/ironrdp-graphics/src/progressive.rs b/crates/ironrdp-graphics/src/progressive.rs
-index f4918d2e..240f8de7 100644
+index f4918d2e..d21535a8 100644
 --- a/crates/ironrdp-graphics/src/progressive.rs
 +++ b/crates/ironrdp-graphics/src/progressive.rs
 @@ -1093,12 +1093,17 @@ impl SurfaceTiles {
@@ -120,6 +120,37 @@ index f4918d2e..240f8de7 100644
          }
      }
  }
+@@ -1296,8 +1304,6 @@ fn count_bitmap_tiles(count: &mut usize, tiles: usize, limit: usize) -> Result<(
+ 
+ /// What [`ProgressiveDecoder::decode_bitmap`] learns of a stream reading it whole.
+ struct StreamSurvey {
+-    /// The band layout of the stream's first CONTEXT block, if it has one.
+-    reduce_extrapolate: Option<bool>,
+     /// Number of tile blocks in the REGION blocks of the stream's first frame.
+     first_frame_tiles: usize,
+ }
+@@ -1307,20 +1313,12 @@ struct StreamSurvey {
+ fn survey_stream(bitmap_data: &[u8]) -> Result<StreamSurvey, ProgressiveDecodeError> {
+     use ironrdp_pdu::codecs::rfx::progressive::{ProgressiveStreamBlock, decode_progressive_stream_blocks};
+ 
+-    let mut survey = StreamSurvey {
+-        reduce_extrapolate: None,
+-        first_frame_tiles: 0,
+-    };
++    let mut survey = StreamSurvey { first_frame_tiles: 0 };
+     let mut first_frame = FirstFrame::default();
+     for block in decode_progressive_stream_blocks(bitmap_data) {
+         let block = block?;
+         let in_first_frame = first_frame.holds(&block);
+         match block {
+-            ProgressiveStreamBlock::Context(context) => {
+-                if survey.reduce_extrapolate.is_none() {
+-                    survey.reduce_extrapolate = Some(context.uses_reduce_extrapolate());
+-                }
+-            }
+             ProgressiveStreamBlock::Region { header, tiles } => {
+                 for tile in tiles {
+                     tile?;
 diff --git a/crates/ironrdp-session/src/fast_path.rs b/crates/ironrdp-session/src/fast_path.rs
 index cf2ad304..1953bc62 100644
 --- a/crates/ironrdp-session/src/fast_path.rs

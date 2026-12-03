@@ -5,15 +5,28 @@ Subject: [PATCH] fix(web): keep clipboard permission changes within the active
  session
 
 ---
- .../src/interfaces/UserInteraction.ts         |   3 +
- .../src/services/PublicAPI.ts                 |   1 +
- .../src/services/clipboard.service.ts         | 167 +++++++++--------
- .../src/services/clipboardLifecycle.test.ts   | 169 +++++++++++++++---
- .../src/services/clipboardMonitoring.test.ts  |  28 +++
- .../src/services/clipboardPause.test.ts       |  16 ++
- .../src/services/remote-desktop.service.ts    |  27 ++-
- 7 files changed, 311 insertions(+), 100 deletions(-)
+ .../iron-remote-desktop/src/interfaces/Session.ts  |   1 +
+ .../src/interfaces/UserInteraction.ts              |   3 +
+ .../iron-remote-desktop/src/services/PublicAPI.ts  |   1 +
+ .../src/services/clipboard.service.ts              | 167 +++++++++++---------
+ .../src/services/clipboardLifecycle.test.ts        | 169 ++++++++++++++++++---
+ .../src/services/clipboardMonitoring.test.ts       |  28 ++++
+ .../src/services/clipboardPause.test.ts            |  16 ++
+ .../src/services/remote-desktop.service.ts         |  32 +++-
+ 8 files changed, 317 insertions(+), 100 deletions(-)
 
+diff --git a/web-client/iron-remote-desktop/src/interfaces/Session.ts b/web-client/iron-remote-desktop/src/interfaces/Session.ts
+index e96c6dba..887c2a9b 100644
+--- a/web-client/iron-remote-desktop/src/interfaces/Session.ts
++++ b/web-client/iron-remote-desktop/src/interfaces/Session.ts
+@@ -11,6 +11,7 @@ export interface Session {
+     releaseAllInputs(): void;
+     synchronizeLockKeys(scrollLock: boolean, numLock: boolean, capsLock: boolean, kanaLock: boolean): void;
+     shutdown(): void;
++    free?(): void;
+     onClipboardPaste(data: ClipboardData): Promise<void>;
+     resize(
+         width: number,
 diff --git a/web-client/iron-remote-desktop/src/interfaces/UserInteraction.ts b/web-client/iron-remote-desktop/src/interfaces/UserInteraction.ts
 index 579c12aa..cbe46492 100644
 --- a/web-client/iron-remote-desktop/src/interfaces/UserInteraction.ts
@@ -671,7 +684,7 @@ index a5ab2daa..db9b7a2a 100644
 +    });
  });
 diff --git a/web-client/iron-remote-desktop/src/services/remote-desktop.service.ts b/web-client/iron-remote-desktop/src/services/remote-desktop.service.ts
-index a2d98477..87831c23 100644
+index a2d98477..11ad51ee 100644
 --- a/web-client/iron-remote-desktop/src/services/remote-desktop.service.ts
 +++ b/web-client/iron-remote-desktop/src/services/remote-desktop.service.ts
 @@ -48,6 +48,7 @@ export class RemoteDesktopService {
@@ -728,18 +741,23 @@ index a2d98477..87831c23 100644
          }
          // File transfer callbacks are protocol-specific and routed through
          // the extension mechanism. The provider supplies the extensions.
-@@ -220,6 +235,10 @@ export class RemoteDesktopService {
+@@ -220,6 +235,15 @@ export class RemoteDesktopService {
  
          const session = await sessionBuilder.connect();
  
 +        if (generation !== this.connectionGeneration) {
-+            session.shutdown();
++            try {
++                session.shutdown();
++            } finally {
++                // The unpublished session never starts run(), so there is no loop to consume shutdown.
++                session.free?.();
++            }
 +            throw new Error('The connection was replaced or closed.');
 +        }
          this.session = session;
          this.fileTransferProvider?.setSession(session);
  
-@@ -235,11 +254,11 @@ export class RemoteDesktopService {
+@@ -235,11 +259,11 @@ export class RemoteDesktopService {
                  loggingService.info('Starting the session.');
                  return await session.run();
              } finally {

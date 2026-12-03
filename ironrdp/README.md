@@ -56,12 +56,12 @@ for measurements, checks and remaining live tests.
 Patch 69 carries the host clipboard-pause API from [tabby-rdp #155](https://github.com/meanaverage/tabby-rdp/pull/155), renumbered after the upstream corrections. It pauses text and pictures in both directions during view only; file permissions are enforced by the host. Patch 70 also rechecks the pause after asynchronous clipboard reads, so an in-flight manual send cannot cross a view-only transition.
 
 Patch 75 keeps clipboard polling, permission changes and deferred writes with their connection. A denied read pauses outgoing polling until permission is granted. If an automatic incoming write fails, the latest remote copy remains available through the component's manual clipboard API.
-Patches 78 and 80 serialize remote clipboard writes across panes in the same document. A pane with a queued copy waits for focus and any write already in progress when the copy arrived. A later write from another pane leaves the older copy available for an explicit save. Delayed writes and automatic format retries check for intervening local changes when clipboard reading is enabled. Patch 81 repeats that check if the pane or window loses focus during the read. If the second read fails or focus changes again, the remote copy remains available for manual save. Receive-only sessions accept remote copies without reading the local clipboard. A pane that pauses, closes or reconnects drops queued copies and format retries.
+Patch 80 serializes remote clipboard writes across panes in the same document. A pane with a queued copy waits for focus and any write already in progress when the copy arrived. A later write from another pane leaves the older copy available for an explicit save. Delayed writes and automatic format retries check for intervening local changes when clipboard reading is enabled. The component repeats that check if the pane or window loses focus during the read. If the second read fails or focus changes again, the remote copy remains available for manual save. Receive-only sessions accept remote copies without reading the local clipboard. A pane that pauses, closes or reconnects drops queued copies and format retries. A file-only clipboard offer retires an older text retry before handling the file offer.
 A private web clipboard format identifies remote copies across windows, reloads and clipboard history, including HTML and PNG that Chromium converts. An explicit send transfers the ordinary formats and strips the marker. Browsers without marker support suppress a matching remote copy until the monitor observes different clipboard contents.
-Patch 79 releases the WebAssembly session immediately if a connection attempt returns after it has been replaced or closed.
+Patch 75 also releases the WebAssembly session immediately if a connection attempt returns after it has been replaced or closed.
 
 Static channels default to 64 MiB per message. Clipboard permits 256 MiB, and audio and DRDYNVC permit 1 MiB.
-Patch 77 lets a configured static-channel set override the DRDYNVC default while preserving explicit processor
+Patches 18 and 74 let a configured static-channel set override the DRDYNVC default while preserving explicit processor
 limits. Dynamic channels default to 64 MiB, with graphics permitting 256 MiB and display/audio-input control
 permitting 1 MiB. All incomplete dynamic messages together may reserve at most the largest limit of a channel
 opened in that session. Exceeding a client message or reassembly limit returns a protocol error and ends the session.
@@ -92,7 +92,7 @@ The release security follow-up also applies patches 31–42 and 52:
 | 42 | Keep oversized surfaces out of client state | Reject unsupported dimensions before recording them or decoding their content. |
 | 52 | Tighten Progressive history and allocation failures | A 512 MiB retained-history budget; fallible pointer and tile-grid buffers with allocation-failure tests. |
 
-Patch 76 releases the native H.264 decoder state and AVC444 frame reservation when an oversized replacement retires a surface.
+Patch 53 releases the native H.264 decoder state and AVC444 frame reservation when an oversized replacement retires a surface.
 
 These limits reject or skip graphics that exceed the client's supported resource budget.
 The Progressive history budget supports one 8K or four 4K displays; larger combinations can exceed it.
