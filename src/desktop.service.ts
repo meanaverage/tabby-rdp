@@ -17,6 +17,7 @@ import { freeRDPFileProvider } from './freerdpFiles'
 import { FreeRDPClipboard, freeRDPClipboardLog } from './freerdpClipboard'
 import { hasFreeRDPWasm, requireFreeRDPWasm } from './freerdpWasm'
 import { FreeRDPView } from './freerdpView'
+import { RemoteCursorHandle, watchRemoteCursor } from './remoteCursor'
 import { createH264Decoder } from './h264'
 import { CLIPBOARD_LABELS, ClipboardMode, clipboardSetting, ClipboardWays, clipboardWays, narrowest, ownClipboard, setUpClipboard, splitPaste } from './clipboard'
 import { ConnectionStatus, STYLE as STATS_STYLE } from './connectionStatus'
@@ -362,6 +363,8 @@ export class DesktopSession {
     readonly statusEl: HTMLElement
     proxy: RDCleanPathProxy | null = null
     ui: any = null
+    /** Adjusts IronRDP's CSS cursors to the remote scale and local pixel density while this connection lasts. */
+    remoteCursor: RemoteCursorHandle | null = null
     /** The connection's log (Copy log): its first lines and its latest, however many the remote brings about. */
     readonly log = new SessionLog()
     /** The log file written for a bug report, while the diagnostic log setting is on (see diagnosticLog.ts). */
@@ -2931,6 +2934,7 @@ export class RemoteDesktopService {
         } else {
             session.ui.resize(size.width, size.height, size.scale)
         }
+        session.remoteCursor?.refresh()
         // grd ignores the scale in the monitor layout: it's set through Mutter (also back to 100%).
         if ((size.scale !== 100 || (before?.scale ?? 100) !== 100) && session.remote && session.spec.id === OWN_DESKTOP && session.spec.kind === 'gnome') {
             session.remote.exec(`python3 - ${size.width} ${size.height} ${size.scale / 100}`, SCALE_SCRIPT).then(out => {
@@ -4603,6 +4607,18 @@ export class RemoteDesktopService {
                 const sheet = new CSSStyleSheet()
                 sheet.replaceSync('.capturing-inputs, canvas:focus, canvas:focus-visible { outline: none !important; }')
                 el.shadowRoot.adoptedStyleSheets = [...el.shadowRoot.adoptedStyleSheets, sheet]
+            }
+            // The remote cursor arrives as a CSS cursor sized for the remote session's scale; adjust it for this
+            // screen's pixel density (see remoteCursor.ts). Reapply when the remote scale changes (applySize).
+            session.remoteCursor?.dispose()
+            const canvas = el.shadowRoot?.querySelector('canvas') ?? null
+            const cursor = canvas ? watchRemoteCursor(canvas, () => (session.remoteSize?.scale ?? 100) / 100) : null
+            session.remoteCursor = cursor
+            if (cursor) {
+                session.onConnectionEnd(() => {
+                    cursor.dispose()
+                    if (session.remoteCursor === cursor) { session.remoteCursor = null }
+                })
             }
 
             // Size the remote display to the pane (see the sharpness setting).
