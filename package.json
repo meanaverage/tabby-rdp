@@ -63,11 +63,11 @@
   },
   "dependencies": {
     "semver": "7.8.6",
-    "ws": "8.23.0"
+    "ws": "8.23.3"
   },
   "devDependencies": {
-    "@angular/core": "22.3.0",
-    "@playwright/test": "1.65.1",
+    "@angular/core": "22.3.4",
+    "@playwright/test": "1.66.1",
     "@types/node": "^26.6.5",
     "@types/semver": "^7.8.0",
     "@typescript/typescript6": "6.0.2",
@@ -76,7 +76,7 @@
     "tabby-settings": "1.0.231-nightly.0",
     "tabby-terminal": "1.0.231-nightly.0",
     "tsx": "^4.23.15",
-    "typescript": "~7.0.2"
+    "typescript": "~7.1.2"
   },
   "tabbyRdp": {
     "minimumTabbyVersion": "1.0.236",
