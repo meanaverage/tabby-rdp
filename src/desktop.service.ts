@@ -4616,6 +4616,9 @@ export class RemoteDesktopService {
                 : target.direct ? `Connecting to ${spec.name}…` : `Connecting to ${spec.name} via ${target.label}…`)
             // The name the server is signed in to as: the SSH host's for its own desktop, and for its VMs' consoles.
             session.traceDestination = `${spec.id === OWN_DESKTOP || spec.hyperv ? target.hostname ?? target.label : endpoint.host}:${endpoint.port}`
+            // A Hyper-V VM's console: the VM's id goes ahead of everything, and the sign-in (the host's) before the RDP
+            // handshake. Its basic console is a picture, keyboard and mouse: no channels for sound, files or resizing.
+            const basic = endpoint.hyperv === 'basic'
             const config = session.ui.configBuilder()
                 .withUsername(username)
                 .withPassword(credentials.password)
@@ -4624,14 +4627,16 @@ export class RemoteDesktopService {
                 .withServerDomain(domain)
                 .withAuthToken(session.proxy!.token)
                 .withDesktopSize({ width, height })
-                // Display control lets the remote monitor follow the pane (live resize, remote scaling).
-                .withExtension(rdp.displayControl(true))
+            // Ask for the Retina scale on the initial connection too: a post-connect resize alone does not always
+            // apply it on the first connection to a Windows session.
+            if (!basic && size.scale !== 100 && spec.kind === 'windows' && typeof rdp.desktopScaleFactor === 'function') {
+                config.withExtension(rdp.desktopScaleFactor(size.scale))
+            }
+            // Display control lets the remote monitor follow the pane (live resize, remote scaling).
+            config.withExtension(rdp.displayControl(true))
             // H.264 in the graphics pipeline, decoded by the browser (hardware-accelerated where it can be). A decoder
             // failure ends the connection, which then reconnects without H.264 (see below). Not for xrdp: it encodes
             // H.264 only in some builds, and without it bitmaps do better there than the pipeline.
-            // A Hyper-V VM's console: the VM's id goes ahead of everything, and the sign-in (the host's) before the RDP
-            // handshake. Its basic console is a picture, keyboard and mouse: no channels for sound, files or resizing.
-            const basic = endpoint.hyperv === 'basic'
             if (spec.hyperv) {
                 if (typeof rdp.vmConnect !== 'function') {
                     throw new Error('this build of IronRDP has no Hyper-V console support')

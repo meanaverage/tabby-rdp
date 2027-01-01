@@ -77,6 +77,8 @@ function ironrdp (connect: (config: string[]) => Promise<any>) {
         Backend: {},
         RdpFileTransferProvider: class { handleFileContentsRequest () { } on () { } dispose () { } },
         displayControl: () => 'displayControl',
+        vmConnect: () => 'vmConnect',
+        desktopScaleFactor: (scale: number) => `desktopScaleFactor ${scale}`,
         graphicsPipeline: (on: boolean) => `graphicsPipeline ${on}`,
         h264Decoder: () => 'h264Decoder',
         h264Supported: async () => true,
@@ -392,6 +394,31 @@ test('a video decoder the browser takes back twice turns H.264 off for the deskt
     assert.match(await connectOnce(), /^H\.264 decoding failed \(the browser took the decoder back\); continuing without it$/)
     assert.equal(await connectOnce(), 'decoding failed')
     assert.ok(!configs[2].includes('withExtension:h264Decoder') && configs[2].includes('withExtension:graphicsPipeline false'), configs[2].join('\n'))
+})
+
+test('a Windows Retina connection asks for its scale at connect; Standard, GNOME, xrdp and basic Hyper-V consoles do not', async () => {
+    const svc = service()
+    const runWith = async (kind: string, scale: number, hyperv?: string) => {
+        let config: string[] = []
+        const { rdp, ready } = ironrdp(async (built: string[]) => {
+            config = built
+            return { run: async () => ({ reason: () => 'ended' }) }
+        })
+        rdp.h264Supported = async () => false
+        const pane = {}
+        const s = session(svc, pane, ready)
+        s.spec = { ...s.spec, kind, ...(hyperv ? { hyperv: 'vm1' } : {}) }
+        s.initialSize = { width: 2560, height: 1600, scale }
+        const ep = hyperv === 'basic' ? { ...endpoint, hyperv: 'basic' } : endpoint
+        await svc.run(pane, target, s.spec, s, rdp, ep)
+        return config
+    }
+    const retina = await runWith('windows', 150)
+    assert.ok(retina.includes('withExtension:desktopScaleFactor 150'), retina.join('\n'))
+    for (const [kind, scale, hyperv, why] of [['windows', 100, undefined, 'Standard'], ['gnome', 150, undefined, 'GNOME'], ['xrdp', 150, undefined, 'xrdp'], ['windows', 150, 'basic', 'basic Hyper-V']] as const) {
+        const config = await runWith(kind, scale, hyperv)
+        assert.ok(!config.some(line => line.startsWith('withExtension:desktopScaleFactor')), `${why} should not set the initial scale: ${config.join('\n')}`)
+    }
 })
 
 test('a sign-in that completes after its desktop was edited or removed doesn\'t save its password again', async t => {
