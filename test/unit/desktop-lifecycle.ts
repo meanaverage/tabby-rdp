@@ -488,17 +488,36 @@ test('a connection fits the remote\'s cursor to the desktop\'s scale, again as t
     Object.assign(s, { connectionDisposers: [], onConnectionEnd, endConnection: () => endConnection.call(s, false) })
     const running = svc.run(pane, target, s.spec, s, rdp, endpoint)
     await connected
-    const header = Buffer.alloc(24)
-    header.write('\x89PNG\r\n\x1a\n', 0, 'latin1')
-    header.writeUInt32BE(13, 8)
-    header.write('IHDR', 12, 'latin1')
-    header.writeUInt32BE(17, 16)
-    header.writeUInt32BE(30, 20)
-    const data = 'data:image/png;base64,' + header.toString('base64'), sent = `url(${data}) 3 6, default`
+    const png = (width: number, height: number) => {
+        const header = Buffer.alloc(24)
+        header.write('\x89PNG\r\n\x1a\n', 0, 'latin1')
+        header.writeUInt32BE(13, 8)
+        header.write('IHDR', 12, 'latin1')
+        header.writeUInt32BE(width, 16)
+        header.writeUInt32BE(height, 20)
+        return 'data:image/png;base64,' + header.toString('base64')
+    }
+    const data = png(17, 30), sent = `url(${data}) 3 6, default`
     const told = () => observers.forEach(f => f())
     canvas.style.cursor = sent
     told()
     assert.equal(canvas.style.cursor, `image-set(url("${data}") 1.5x) 2 4, default`)
+    // On a screen of 100%, with the desktop as it was, the remote's next cursor has the same share of the picture.
+    ;(globalThis as any).window.devicePixelRatio = 1
+    const capped = png(17, 32)
+    canvas.style.cursor = `url(${capped}) 3 6, default`
+    told()
+    assert.equal(canvas.style.cursor, `image-set(url("${capped}") 1.2987x) 2 5, default`)
+    // At actual size the picture has one of the remote's pixels to each of the page's, and so has the cursor.
+    Object.assign(svc.config.store.remoteDesktop, { resize: 'off', zoom: 'actual' })
+    svc.applyZoom(s)
+    assert.equal(canvas.style.cursor, `url(${capped}) 3 6, default`)
+    svc.config.store.remoteDesktop.zoom = 'fit'
+    svc.applyZoom(s)
+    assert.equal(canvas.style.cursor, `image-set(url("${capped}") 1.2987x) 2 5, default`)
+    svc.config.store.remoteDesktop.resize = 'live'
+    canvas.style.cursor = sent
+    told()
     // Sharpness set to Standard while connected: the cursor is the remote's own again.
     svc.applySize(s, { width: 1280, height: 800, scale: 100 })
     assert.equal(canvas.style.cursor, sent)

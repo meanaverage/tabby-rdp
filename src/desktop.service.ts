@@ -2849,6 +2849,12 @@ export class RemoteDesktopService {
 
     private applyZoom (session: DesktopSession): void {
         try { session.ui?.setScale(this.screenScale()) } catch { }
+        session.remoteCursor?.refresh()
+    }
+
+    /** How many of the remote's pixels the picture has to each of the page's: one at actual size, else by its scale. */
+    private pictureScale (session: DesktopSession): number {
+        return this.screenScale() === 3 ? 1 : (session.remoteSize?.scale ?? 100) / 100
     }
 
     /** Shows the desktop's connection-status indicator while the setting is on and the desktop shows, connected. */
@@ -4608,11 +4614,11 @@ export class RemoteDesktopService {
                 sheet.replaceSync('.capturing-inputs, canvas:focus, canvas:focus-visible { outline: none !important; }')
                 el.shadowRoot.adoptedStyleSheets = [...el.shadowRoot.adoptedStyleSheets, sheet]
             }
-            // The remote cursor arrives as a CSS cursor sized for the remote session's scale; adjust it for this
-            // screen's pixel density (see remoteCursor.ts). Reapply when the remote scale changes (applySize).
+            // The remote cursor arrives as a CSS cursor sized for the remote session's scale; give it the
+            // size it has in the picture (see remoteCursor.ts), again as the scale (applySize) or the zoom changes.
             session.remoteCursor?.dispose()
             const canvas = el.shadowRoot?.querySelector('canvas') ?? null
-            const cursor = canvas ? watchRemoteCursor(canvas, () => (session.remoteSize?.scale ?? 100) / 100) : null
+            const cursor = canvas ? watchRemoteCursor(canvas, () => this.pictureScale(session)) : null
             session.remoteCursor = cursor
             if (cursor) {
                 session.onConnectionEnd(() => {
