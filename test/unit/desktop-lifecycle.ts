@@ -467,7 +467,10 @@ test('a connection fits the remote\'s cursor to the desktop\'s scale, again as t
     t.after(() => Object.assign(globalThis, replaced))
     ;(globalThis as any).MutationObserver = class {
         constructor (private told: () => void) { }
-        observe (): void { observers.add(this.told) }
+        observe (_: unknown, { attributeFilter }: { attributeFilter: string[] }): void {
+            assert.deepEqual(attributeFilter, ['style', 'width', 'height'])
+            observers.add(this.told)
+        }
         disconnect (): void { observers.delete(this.told) }
     }
     ;(globalThis as any).CSSStyleSheet = class { replaceSync (): void { } }
@@ -476,7 +479,9 @@ test('a connection fits the remote\'s cursor to the desktop\'s scale, again as t
     const svc = service(changes)
     svc.config.store.remoteDesktop.sharpness = 'retina'
     delete svc.applySize
-    const canvas: any = { style: { cursor: '' } }
+    // (a picture of 1920 pixels, and how wide the page shows it)
+    let shown = 1280
+    const canvas: any = { style: { cursor: '' }, width: 1920, getBoundingClientRect: () => ({ width: shown }) }
     let started!: () => void, finish!: (end: unknown) => void
     const connected = new Promise<void>(resolve => { started = resolve })
     const { rdp, ready } = ironrdp(async () => ({ run: () => { started(); return new Promise(resolve => { finish = resolve }) } }),
@@ -512,7 +517,7 @@ test('a connection fits the remote\'s cursor to the desktop\'s scale, again as t
     // At actual size the picture has one of the remote's pixels to each of the page's, and so has the cursor.
     // (set in another window: the picture and the cursor go together, and a change of something else sets neither again)
     const scales: number[] = [], setScale = s.ui.setScale
-    s.ui.setScale = (scale: number) => { scales.push(scale) }
+    s.ui.setScale = (scale: number) => { scales.push(scale); shown = scale === 3 ? 1920 : 1280 }
     for (const method of ['applyClipboard', 'applyMicrophone', 'noteDesk', 'migrateConfig']) { svc[method] = () => { } }
     const changed = () => changes.forEach(f => f())
     Object.assign(svc.config.store.remoteDesktop, { resize: 'off', zoom: 'actual' })
@@ -528,6 +533,27 @@ test('a connection fits the remote\'s cursor to the desktop\'s scale, again as t
     changed()
     assert.deepEqual(scales, [3, 1])
     s.ui.setScale = setScale
+    // A picture that fits at actual size has the same cursor; one in a smaller pane has a smaller one. The component
+    // sets the size in the canvas's style, and nothing else tells of it.
+    const sizes: [number, string][] = [[1920, sent], [640, `image-set(url("${data}") 3x) 1 2, default`], [1280, `image-set(url("${data}") 1.5x) 2 4, default`]]
+    canvas.style.cursor = sent
+    for (const [width, cursor] of sizes) {
+        shown = width
+        told()
+        assert.equal(canvas.style.cursor, cursor, `a picture ${width} wide`)
+    }
+    // (the desktop's own resolution changed, in a picture of the same width)
+    canvas.width = 2560
+    told()
+    assert.equal(canvas.style.cursor, `image-set(url("${data}") 2x) 2 3, default`)
+    canvas.width = 1920
+    // Hidden, it has the size the desktop's scale gives it.
+    shown = 0
+    told()
+    assert.equal(canvas.style.cursor, `image-set(url("${data}") 1.5x) 2 4, default`)
+    shown = 1280
+    canvas.style.cursor = `url(${capped}) 3 6, default`
+    told()
     assert.equal(canvas.style.cursor, `image-set(url("${capped}") 1.2987x) 2 5, default`)
     svc.config.store.remoteDesktop.resize = 'live'
     canvas.style.cursor = sent

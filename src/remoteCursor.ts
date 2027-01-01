@@ -24,14 +24,14 @@ const MAX_CURSOR_SIZE = 32
 const CAPPED_VISIBLE_RATIO = 0.77
 
 export interface CursorScale {
-    /** Remote session scale, e.g. 1.5 for 150%. */
+    /** The remote's pixels to each of the page's in the picture, e.g. 1.5 for a desktop at 150% that fills its pane. */
     remoteScale: number
     /** Whether CSS `cursor: image-set()` is supported; defaults to a feature check in the page. */
     imageSet?: boolean
 }
 
 export interface RemoteCursorHandle {
-    /** Recompute the displayed cursor after the remote scale changes. */
+    /** Recompute the displayed cursor after the scale changed without the canvas changing. */
     refresh (): void
     /** Stop observing the canvas. */
     dispose (): void
@@ -82,8 +82,8 @@ export function supportsImageSetCursor (): boolean {
 
 /**
  * Adjust the cursors IronRDP writes on its canvas in place. The component's own cursor callback sets `canvas.style.cursor`
- * directly; observing the canvas lets this run without changing the vendored component, and it reapplies the current
- * cursor when the remote scale changes. Returns null where the page has no MutationObserver.
+ * directly; observing the canvas lets this run without changing the vendored component. The component also sets the
+ * picture's size there, in its style and its width and height: the current cursor is fitted again to each. Returns null where the page has no MutationObserver.
  */
 export function watchRemoteCursor (
     canvas: HTMLCanvasElement, remoteScale: () => number, imageSet = supportsImageSetCursor(),
@@ -101,10 +101,11 @@ export function watchRemoteCursor (
     const observer = new MutationObserver(() => {
         if (!active) { return }
         const current = canvas.style.cursor ?? ''
-        // Our own writes match `applied`; any other value was set by IronRDP or a cursor override.
-        if (current !== applied) { apply(current) }
+        // Our own writes match `applied`; any other value was set by IronRDP or a cursor override. With the cursor as it
+        // was, the picture's size may have changed.
+        apply(current === applied ? raw : current)
     })
-    observer.observe(canvas, { attributes: true, attributeFilter: ['style'] })
+    observer.observe(canvas, { attributes: true, attributeFilter: ['style', 'width', 'height'] })
     apply(raw)
     return {
         refresh (): void {

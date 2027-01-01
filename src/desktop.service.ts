@@ -2856,9 +2856,14 @@ export class RemoteDesktopService {
         session.remoteCursor?.refresh()
     }
 
-    /** How many of the remote's pixels the picture has to each of the page's: one at actual size, else by its scale. */
-    private pictureScale (session: DesktopSession): number {
-        return session.zoom === 3 ? 1 : (session.remoteSize?.scale ?? 100) / 100
+    /**
+     * How many of the remote's pixels the picture has to each of the page's, measured on the picture as it is shown: how
+     * it fits the pane, its zoom and its resolution are all in it. A Standard desktop's cursors stay IronRDP's. While the
+     * pane is hidden there is nothing to measure, and the desktop's scale is what it will have.
+     */
+    private pictureScale (session: DesktopSession, canvas: HTMLCanvasElement): number {
+        const scale = (session.remoteSize?.scale ?? 100) / 100, shown = canvas.getBoundingClientRect().width
+        return scale > 1 && shown > 0 ? canvas.width / shown : scale
     }
 
     /** Shows the desktop's connection-status indicator while the setting is on and the desktop shows, connected. */
@@ -4619,10 +4624,10 @@ export class RemoteDesktopService {
                 el.shadowRoot.adoptedStyleSheets = [...el.shadowRoot.adoptedStyleSheets, sheet]
             }
             // The remote cursor arrives as a CSS cursor sized for the remote session's scale; give it the
-            // size it has in the picture (see remoteCursor.ts), again as the scale (applySize) or the zoom changes.
+            // size it has in the picture (see remoteCursor.ts), again as the picture is shown at another size.
             session.remoteCursor?.dispose()
             const canvas = el.shadowRoot?.querySelector('canvas') ?? null
-            const cursor = canvas ? watchRemoteCursor(canvas, () => this.pictureScale(session)) : null
+            const cursor = canvas ? watchRemoteCursor(canvas, () => this.pictureScale(session, canvas)) : null
             session.remoteCursor = cursor
             if (cursor) {
                 session.onConnectionEnd(() => {
