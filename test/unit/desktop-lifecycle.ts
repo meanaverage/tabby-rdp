@@ -20,16 +20,16 @@ const load = (Module as any)._load
 ;(Module as any)._load = function (request: string, ...rest: unknown[]) {
     return request in stubs ? stubs[request] : load.call(this, request, ...rest)
 }
-const { RemoteDesktopService } = require('../../dist/desktop.service.js')
+const { DesktopSession, RemoteDesktopService } = require('../../dist/desktop.service.js')
 const rdcleanpath = require('../../dist/rdcleanpath.js')
 const WebSocket = require('ws')
 
 /** The service on a config of its own; what it would do to Tabby's window around a connection is left out. */
-function service () {
+function service (told: (() => void)[] = []) {
     const config = {
         store: { remoteDesktop: { desktops: [], accounts: [], trustedCertificates: [], withoutNla: [] }, profiles: [] },
         save () { },
-        changed$: { subscribe () { } },
+        changed$: { subscribe (f: () => void) { told.push(f) } },
     }
     const notifications = { notice () { }, info () { }, error () { } }
     const zone = { run: (f: () => unknown) => f(), runOutsideAngular: (f: () => unknown) => f() }
@@ -48,10 +48,10 @@ function service () {
  * IronRDP as run() uses it, and the component it puts in the layer. The component's connect() does `connect`, with
  * the configuration it was built with; the connection's run() does `run`. Decoders made are kept.
  */
-function ironrdp (connect: (config: string[]) => Promise<any>) {
+function ironrdp (connect: (config: string[]) => Promise<any>, shadowRoot?: object) {
     const decoders: any[] = []
     let ready: (event: unknown) => void = () => { }
-    const element = { setAttribute () { }, addEventListener: (_: string, handler: (event: unknown) => void) => { ready = handler } }
+    const element = { shadowRoot, setAttribute () { }, addEventListener: (_: string, handler: (event: unknown) => void) => { ready = handler } }
     ;(globalThis as any).document = { createElement: () => element }
     const ui = {
         enableFileTransfer (provider: any) {
@@ -61,6 +61,7 @@ function ironrdp (connect: (config: string[]) => Promise<any>) {
         setEnableClipboard () { },
         async setClipboardPaused () { },
         setVisibility () { },
+        resize () { },
         configBuilder () {
             const config: string[] = []
             const builder: any = new Proxy({}, {
@@ -410,7 +411,8 @@ test('a Windows Retina connection asks for its scale at connect; Standard, GNOME
         s.spec = { ...s.spec, kind, ...(hyperv ? { hyperv: 'vm1' } : {}) }
         s.initialSize = { width: 2560, height: 1600, scale }
         const ep = hyperv === 'basic' ? { ...endpoint, hyperv: 'basic' } : endpoint
-        await svc.run(pane, target, s.spec, s, rdp, ep)
+        const outcome = await svc.run(pane, target, s.spec, s, rdp, ep)
+        assert.equal(outcome.connected, true, outcome.error)
         return config
     }
     const retina = await runWith('windows', 150)
@@ -419,6 +421,165 @@ test('a Windows Retina connection asks for its scale at connect; Standard, GNOME
         const config = await runWith(kind, scale, hyperv)
         assert.ok(!config.some(line => line.startsWith('withExtension:desktopScaleFactor')), `${why} should not set the initial scale: ${config.join('\n')}`)
     }
+})
+
+/** The page's density, for a test. */
+function screenOf (t: any, devicePixelRatio: number): void {
+    const before = Object.getOwnPropertyDescriptor(globalThis, 'window')
+    Object.defineProperty(globalThis, 'window', { configurable: true, writable: true, value: { ...(globalThis as any).window, devicePixelRatio } })
+    t.after(() => { if (before) { Object.defineProperty(globalThis, 'window', before) } else { delete (globalThis as any).window } })
+}
+
+test('the first connection of a Windows desktop takes its size and its scale from the pane and the screen', async t => {
+    screenOf(t, 1.5)
+    const connectWith = async (sharpness: string, without?: string) => {
+        const svc = service()
+        svc.config.store.remoteDesktop.sharpness = sharpness
+        let config: string[] = []
+        const { rdp, ready } = ironrdp(async (built: string[]) => {
+            config = built
+            return { run: async () => ({ reason: () => 'ended' }) }
+        })
+        rdp.h264Supported = async () => false
+        if (without) { delete (rdp as any)[without] }
+        const pane = {}
+        const s = session(svc, pane, ready)
+        const outcome = await svc.run(pane, target, s.spec, s, rdp, endpoint)
+        assert.equal(outcome.connected, true, outcome.error)
+        return config
+    }
+    const retina = await connectWith('retina')
+    assert.ok(retina.includes('withDesktopSize:{"width":1920,"height":1200}'), retina.join('\n'))
+    assert.ok(retina.includes('withExtension:desktopScaleFactor 150'), retina.join('\n'))
+    const standard = await connectWith('standard')
+    assert.ok(standard.includes('withDesktopSize:{"width":1280,"height":800}'), standard.join('\n'))
+    assert.ok(!standard.some(line => line.startsWith('withExtension:desktopScaleFactor')), standard.join('\n'))
+    // A build of IronRDP without the extension connects as before.
+    const older = await connectWith('retina', 'desktopScaleFactor')
+    assert.ok(older.includes('withDesktopSize:{"width":1920,"height":1200}'), older.join('\n'))
+    assert.ok(!older.some(line => line.startsWith('withExtension:desktopScaleFactor')), older.join('\n'))
+})
+
+test('a connection fits the remote\'s cursor to the desktop\'s scale, again as the desktop\'s scale changes, and leaves it alone once it ended', async t => {
+    screenOf(t, 1.5)
+    const observers = new Set<() => void>()
+    const sizes = new Set<() => void>()
+    const replaced = { ResizeObserver: (globalThis as any).ResizeObserver, MutationObserver: (globalThis as any).MutationObserver, CSSStyleSheet: (globalThis as any).CSSStyleSheet, CSS: (globalThis as any).CSS }
+    t.after(() => Object.assign(globalThis, replaced))
+    ;(globalThis as any).MutationObserver = class {
+        constructor (private told: () => void) { }
+        observe (_: unknown, { attributeFilter }: { attributeFilter: string[] }): void {
+            assert.deepEqual(attributeFilter, ['style', 'width', 'height'])
+            observers.add(this.told)
+        }
+        disconnect (): void { observers.delete(this.told) }
+    }
+    ;(globalThis as any).ResizeObserver = class {
+        constructor (private told: () => void) { }
+        observe (element: unknown): void { assert.equal(element, canvas); sizes.add(this.told) }
+        disconnect (): void { sizes.delete(this.told) }
+    }
+    ;(globalThis as any).CSSStyleSheet = class { replaceSync (): void { } }
+    ;(globalThis as any).CSS = { supports: () => true }
+    const changes: (() => void)[] = []
+    const svc = service(changes)
+    svc.config.store.remoteDesktop.sharpness = 'retina'
+    delete svc.applySize
+    // (a picture of 1920 pixels, and how wide the page shows it)
+    let shown = 1280
+    const canvas: any = { style: { cursor: '' }, width: 1920, getBoundingClientRect: () => ({ width: shown }) }
+    let started!: () => void, finish!: (end: unknown) => void
+    const connected = new Promise<void>(resolve => { started = resolve })
+    const { rdp, ready } = ironrdp(async () => ({ run: () => { started(); return new Promise(resolve => { finish = resolve }) } }),
+        { adoptedStyleSheets: [], querySelector: () => canvas })
+    rdp.h264Supported = async () => false
+    const pane = {}
+    const s = session(svc, pane, ready)
+    // The end of a connection as the desktop itself makes it; the parts this test has none of are left out.
+    const { onConnectionEnd, endConnection } = DesktopSession.prototype
+    Object.assign(s, { connectionDisposers: [], onConnectionEnd, endConnection: () => endConnection.call(s, false) })
+    const running = svc.run(pane, target, s.spec, s, rdp, endpoint)
+    // (a connection that ends before it started says why, rather than being waited for)
+    await Promise.race([connected, running.then((outcome: any) => assert.fail(outcome?.error ?? 'the connection ended before it started'))])
+    const png = (width: number, height: number) => {
+        const header = Buffer.alloc(24)
+        header.write('\x89PNG\r\n\x1a\n', 0, 'latin1')
+        header.writeUInt32BE(13, 8)
+        header.write('IHDR', 12, 'latin1')
+        header.writeUInt32BE(width, 16)
+        header.writeUInt32BE(height, 20)
+        return 'data:image/png;base64,' + header.toString('base64')
+    }
+    const data = png(17, 30), sent = `url(${data}) 3 6, default`
+    const told = () => observers.forEach(f => f())
+    canvas.style.cursor = sent
+    told()
+    assert.equal(canvas.style.cursor, `image-set(url("${data}") 1.5x) 2 4, default`)
+    // On a screen of 100%, with the desktop as it was, the remote's next cursor has the same share of the picture.
+    ;(globalThis as any).window.devicePixelRatio = 1
+    const capped = png(17, 32)
+    canvas.style.cursor = `url(${capped}) 3 6, default`
+    told()
+    assert.equal(canvas.style.cursor, `image-set(url("${capped}") 1.2987x) 2 5, default`)
+    // At actual size the picture has one of the remote's pixels to each of the page's, and so has the cursor.
+    // (set in another window: the picture and the cursor go together, and a change of something else sets neither again)
+    const scales: number[] = [], setScale = s.ui.setScale
+    // (the component lays the picture out some time after it was asked to, on an element around the canvas)
+    const laidOut = (width: number) => { shown = width; sizes.forEach(f => f()) }
+    s.ui.setScale = (scale: number) => { scales.push(scale) }
+    for (const method of ['applyClipboard', 'applyMicrophone', 'noteDesk', 'migrateConfig']) { svc[method] = () => { } }
+    const changed = () => changes.forEach(f => f())
+    Object.assign(svc.config.store.remoteDesktop, { resize: 'off', zoom: 'actual' })
+    canvas.style.cursor = `url(${capped}) 3 6, pointer`
+    told()
+    assert.equal(canvas.style.cursor, `image-set(url("${capped}") 1.2987x) 2 5, pointer`, 'as the picture is still shown')
+    canvas.style.cursor = `url(${capped}) 3 6, default`
+    told()
+    changed(); changed()
+    assert.deepEqual(scales, [3])
+    laidOut(1920)
+    assert.equal(canvas.style.cursor, `image-set(url("${capped}") 0.8658x) 3 7, url("${capped}") 3 6, default`)
+    svc.config.store.remoteDesktop.zoom = 'fit'
+    changed()
+    assert.deepEqual(scales, [3, 1])
+    laidOut(1280)
+    s.ui.setScale = setScale
+    // Each keeps its share of the picture at every size it is shown at, larger than the remote's own as well. One over 32
+    // pixels has the remote's own after it, for where the browser draws none that large.
+    const shares: [number, string, string][] = [[1920, '', '0.8658x) 3 7, own'], [640, '3x) 1 2', '2.5974x) 1 2'], [2560, '0.75x) 4 8, own', '0.6494x) 5 9, own'], [1856, '1.0345x) 3 6', '0.8957x) 3 7, own'], [1280, '1.5x) 2 4', '1.2987x) 2 5']]
+    for (const [width, whole, cut] of shares) {
+        for (const [bitmap, fitted] of [[data, whole], [capped, cut]]) {
+            canvas.style.cursor = `url(${bitmap}) 3 6, default`
+            told()
+            laidOut(width)
+            assert.equal(canvas.style.cursor, fitted ? `image-set(url("${bitmap}") ${fitted.replace('own', `url("${bitmap}") 3 6`)}, default` : sent, `a picture ${width} wide`)
+        }
+    }
+    canvas.style.cursor = sent
+    // (the desktop's own resolution changed, in a picture of the same width)
+    canvas.width = 2560
+    told()
+    assert.equal(canvas.style.cursor, `image-set(url("${data}") 2x) 2 3, default`)
+    canvas.width = 1920
+    // Hidden, it has the size the desktop's scale gives it.
+    shown = 0
+    told()
+    assert.equal(canvas.style.cursor, `image-set(url("${data}") 1.5x) 2 4, default`)
+    shown = 1280
+    canvas.style.cursor = `url(${capped}) 3 6, default`
+    told()
+    assert.equal(canvas.style.cursor, `image-set(url("${capped}") 1.2987x) 2 5, default`)
+    svc.config.store.remoteDesktop.resize = 'live'
+    canvas.style.cursor = sent
+    told()
+    // Sharpness set to Standard while connected: the cursor is the remote's own again.
+    svc.applySize(s, { width: 1280, height: 800, scale: 100 })
+    assert.equal(canvas.style.cursor, sent)
+    assert.equal(observers.size, 1)
+    finish({ reason: () => 'ended' })
+    await running
+    assert.equal(observers.size + sizes.size, 0, 'the canvas of a connection that ended is not watched')
+    assert.equal(s.remoteCursor, null)
 })
 
 test('a sign-in that completes after its desktop was edited or removed doesn\'t save its password again', async t => {

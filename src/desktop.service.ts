@@ -365,6 +365,8 @@ export class DesktopSession {
     ui: any = null
     /** Adjusts IronRDP's CSS cursors to the remote scale and local pixel density while this connection lasts. */
     remoteCursor: RemoteCursorHandle | null = null
+    /** IronRDP's ScreenScale the picture was last given (see RemoteDesktopService.applyZoom). */
+    zoom: 1 | 3 = 1
     /** The connection's log (Copy log): its first lines and its latest, however many the remote brings about. */
     readonly log = new SessionLog()
     /** The log file written for a bug report, while the diagnostic log setting is on (see diagnosticLog.ts). */
@@ -887,10 +889,11 @@ export class RemoteDesktopService {
     ) {
         // The settings also change without updateSettings: saved in another Tabby window, in Settings › Config file, or
         // by config sync. Open desktops narrow their clipboard then too, as they do from here (see applyClipboard), and
-        // the microphone turned off stops at once there as well.
+        // the microphone turned off stops at once there as well. A picture shown at another size is shown so there too.
         config.changed$.subscribe(() => this.sessions.forEach(session => {
             this.applyClipboard(session)
             this.applyMicrophone(session)
+            if (session.ui && session.zoom !== this.screenScale()) { this.applyZoom(session) }
         }))
         config.changed$.subscribe(() => this.noteDesk())
         // What older versions saved, brought up to date once the config is there, and whenever it changes: config sync
@@ -2848,7 +2851,19 @@ export class RemoteDesktopService {
     }
 
     private applyZoom (session: DesktopSession): void {
-        try { session.ui?.setScale(this.screenScale()) } catch { }
+        session.zoom = this.screenScale()
+        try { session.ui?.setScale(session.zoom) } catch { }
+        session.remoteCursor?.refresh()
+    }
+
+    /**
+     * The desktop's scale, and how many of the remote's pixels the picture has to each of the page's, measured on the
+     * picture as it is shown: how it fits the pane, its zoom and its resolution are all in it. While the pane is hidden
+     * there is nothing to measure, and the desktop's scale is what it will have.
+     */
+    private cursorScale (session: DesktopSession, canvas: HTMLCanvasElement): { remoteScale: number, pictureScale: number } {
+        const remoteScale = (session.remoteSize?.scale ?? 100) / 100, shown = canvas.getBoundingClientRect().width
+        return { remoteScale, pictureScale: shown > 0 ? canvas.width / shown : remoteScale }
     }
 
     /** Shows the desktop's connection-status indicator while the setting is on and the desktop shows, connected. */
@@ -4608,11 +4623,11 @@ export class RemoteDesktopService {
                 sheet.replaceSync('.capturing-inputs, canvas:focus, canvas:focus-visible { outline: none !important; }')
                 el.shadowRoot.adoptedStyleSheets = [...el.shadowRoot.adoptedStyleSheets, sheet]
             }
-            // The remote cursor arrives as a CSS cursor sized for the remote session's scale; adjust it for this
-            // screen's pixel density (see remoteCursor.ts). Reapply when the remote scale changes (applySize).
+            // The remote cursor arrives as a CSS cursor sized for the remote session's scale; give it the
+            // size it has in the picture (see remoteCursor.ts), again as the picture is shown at another size.
             session.remoteCursor?.dispose()
             const canvas = el.shadowRoot?.querySelector('canvas') ?? null
-            const cursor = canvas ? watchRemoteCursor(canvas, () => (session.remoteSize?.scale ?? 100) / 100) : null
+            const cursor = canvas ? watchRemoteCursor(canvas, () => this.cursorScale(session, canvas)) : null
             session.remoteCursor = cursor
             if (cursor) {
                 session.onConnectionEnd(() => {
