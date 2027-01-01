@@ -139,6 +139,9 @@ export function clipboardPaths (): string[] {
     return list.split(/\r?\n/).filter(l => l.startsWith('file://')).map(l => decodeURIComponent(new URL(l).pathname))
 }
 
+/** How long a paste waits for the remote to take in the files offered for it, in ms; then it is sent all the same. */
+const OFFER_WAIT = 3000
+
 /**
  * How a pasted file is opened to read a part of it. It is the file that was offered, not whatever has its name now:
  * the remote can ask again much later, and a link put in its place meanwhile isn't followed, nor a pipe waited on
@@ -510,8 +513,15 @@ export class FileTransfer {
     lastSaved: string[] = []
     /** The copied files offered for a paste and not pasted yet (see pasteClipboardFiles). */
     private pendingPaste: string | null = null
-    /** Resolves when the remote has taken in the files last offered (its Format List Response): true if it accepted them. */
+    /**
+     * Resolves when the remote has taken in the files last offered (its Format List Response): true if it accepted them,
+     * or didn't say within OFFER_WAIT; false if it refused them, or others were offered in their place meanwhile.
+     */
     private offerTaken: Promise<boolean> | null = null
+    /** Ends the wait for that answer; null once it has ended. */
+    private endOffer: ((taken: boolean) => void) | null = null
+    /** How many offers were made: an answer is for the last one only. */
+    offers = 0
     /**
      * Whether the last ⌘V was taken with nothing offered for it (see pasteClipboardFiles), the remote not even asked:
      * offerAnswered's false then isn't the remote's.
@@ -674,6 +684,7 @@ export class FileTransfer {
      */
     revoke (): void {
         this.pendingPaste = null
+        this.endOffer?.(false)
         this.waiting.splice(0).forEach(request => this.refuse(request))
         try {
             if (this.provider.isUploadInProgress?.()) {
@@ -938,11 +949,18 @@ export class FileTransfer {
         try {
             // The remote answers the new clipboard before it can paste it; a paste sent sooner gets what it had.
             this.nothingOffered = false
+            this.endOffer?.(false)
+            this.offers++
             this.offerTaken = new Promise<boolean>(resolve => {
-                const answered = (ok: boolean) => {
+                const end = (taken: boolean) => {
+                    clearTimeout(timer)
                     this.provider.off('format-list-response', answered)
-                    resolve(!!ok)
+                    if (this.endOffer === end) { this.endOffer = null }
+                    resolve(taken)
                 }
+                const answered = (ok: boolean) => end(!!ok)
+                const timer = setTimeout(() => end(true), OFFER_WAIT)
+                this.endOffer = end
                 this.provider.on('format-list-response', answered)
             })
             // The new offer takes the last one's place, and its reads with it: requests still waiting were for those,
@@ -965,19 +983,31 @@ export class FileTransfer {
                 (e: any) => { this.log(`files: upload: ${e?.message ?? e}`); this.toast(`Copying to the remote desktop failed: ${e?.message ?? e}`) },
             )
         } catch (e: any) {
+            this.endOffer?.(false)
             this.log(`files: not offered: ${e?.message ?? e}`)
             this.toast(`Couldn't offer the files: ${e?.message ?? e}`)
             return null
         }
     }
 
+    /** Whether a paste sent now gets the files just offered (see offerTaken). */
+    offerAnswered (): Promise<boolean> {
+        return this.offerTaken ?? Promise.resolve(true)
+    }
+
     /**
-     * Resolves once the remote has taken in the files just offered (true), or said no (false), or after `timeoutMs`
-     * without an answer (true: paste anyway), so that a paste sent then gets them.
+     * Whether the files on this computer's clipboard are offered to the remote for a paste that is still to come, as the
+     * remote hasn't answered: keys sent now would paste what it had before.
      */
-    offerAnswered (timeoutMs = 3000): Promise<boolean> {
-        const taken = this.offerTaken
-        return taken ? Promise.race([taken, new Promise<boolean>(resolve => setTimeout(() => resolve(true), timeoutMs))]) : Promise.resolve(true)
+    pasteWaiting (): boolean {
+        if (!this.endOffer || this.pendingPaste === null) {
+            return false
+        }
+        try {
+            return clipboardPaths().join('\n') === this.pendingPaste
+        } catch {
+            return false
+        }
     }
 
     /**

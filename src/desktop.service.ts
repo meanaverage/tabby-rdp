@@ -3350,33 +3350,63 @@ export class RemoteDesktopService {
             }
         }
         for (const { pane: into, session } of targets) {
+            // (its paste of the same files is still to come)
+            if (session.files?.pasteWaiting?.()) {
+                continue
+            }
             // Each pastes once it has taken in the new clipboard, however long that takes it.
-            const offered = session.files?.pasteClipboardFiles() ?? false
-            // Taken with nothing it could send (see FileTransfer.pasteClipboardFiles, which logs why): the remote
-            // wasn't asked, and didn't refuse anything.
-            const nothing = offered && session.files!.nothingOffered
-            ;(offered ? session.files!.offerAnswered() : this.sendClipboard(session)).then(ok => {
-                if (!ok) {
-                    session.log.push(nothing ? 'paste to all desktops: no Ctrl+V: none of the files copied here could be sent'
-                        : `paste to all desktops: the remote refused the ${offered ? 'files' : 'clipboard'}`)
-                    return
-                }
-                // That can take seconds. Ctrl+V goes only if the desktop still takes a paste from here: not once the
-                // clipboard narrowed for it, or it went view only, out of sight or away meanwhile (`visible` stays true
-                // in a tab in the background, which isn't in view).
-                if (this.sessions.get(into) !== session || !this.takesAll(into, session) || !this.inView(into, session) || !this.clipboardWaysOf(session).toRemote) {
-                    session.log.push('paste to all desktops: no Ctrl+V: the desktop stopped taking a paste from here meanwhile')
-                    return
-                }
-                try {
-                    session.ui.ctrlV()
-                    session.log.push('keys: Ctrl+V (paste to all desktops)')
-                } catch (e: any) {
-                    session.log.push(`paste to all desktops: ${e?.message ?? e}`)
-                }
-            })
+            if (session.files?.pasteClipboardFiles()) {
+                this.pasteOffered(into, session, 'paste to all desktops')
+            } else {
+                this.pasteOnce(into, session, this.sendClipboard(session), 'paste to all desktops', () => 'the remote refused the clipboard')
+            }
         }
         return targets.length
+    }
+
+    /** Ctrl+V for the files just offered to a desktop (see FileTransfer.pasteClipboardFiles), once it has taken them in. */
+    private pasteOffered (pane: DesktopPane, session: DesktopSession, what: string): void {
+        const files = session.files!, offer = files.offers
+        // Taken with nothing it could send (pasteClipboardFiles logs why): the remote wasn't asked, and refused nothing.
+        const nothing = files.nothingOffered
+        this.pasteOnce(pane, session, files.offerAnswered(), what, () => nothing ? 'none of the files copied here could be sent'
+            : files.offers !== offer ? 'other files were offered meanwhile' : 'the remote refused the files')
+    }
+
+    /**
+     * Ctrl+V on a desktop once it has the new clipboard (`taken`), which can take seconds. It goes only if the desktop still
+     * takes a paste from here: not once the clipboard narrowed for it, or it went view only, out of sight or away
+     * meanwhile (`visible` stays true in a tab in the background, which isn't in view). It goes to that desktop by itself:
+     * neither the tab in front nor the keyboard's focus changes for it. `refused`: why, where it wasn't taken.
+     */
+    private pasteOnce (pane: DesktopPane, session: DesktopSession, taken: Promise<boolean>, what: string, refused: () => string): void {
+        taken.then(ok => {
+            if (this.sessions.get(pane) !== session || !this.takesAll(pane, session) || !this.inView(pane, session) || !this.clipboardWaysOf(session).toRemote) {
+                session.log.push(`${what}: no Ctrl+V: the desktop stopped taking a paste from here meanwhile`)
+                return
+            }
+            if (!ok) {
+                session.log.push(`${what}: no Ctrl+V: ${refused()}`)
+                return
+            }
+            try {
+                this.pressPaste(session)
+                session.log.push(`keys: Ctrl+V (${what})`)
+            } catch (e: any) {
+                session.log.push(`${what}: ${e?.message ?? e}`)
+            }
+        })
+    }
+
+    /** Ctrl+V in whatever window is active on the desktop. A Ctrl that is down there already stays down. */
+    private pressPaste (session: DesktopSession): void {
+        if (!['ControlLeft', 'ControlRight'].some(code => session.keysDown?.has(code))) {
+            session.ui.ctrlV()
+            return
+        }
+        for (const type of ['keydown', 'keyup']) {
+            session.ui.sendKeyboardEvent(new KeyboardEvent(type, { key: 'v', code: 'KeyV', ctrlKey: true, cancelable: true }))
+        }
     }
 
     /**
@@ -3403,15 +3433,24 @@ export class RemoteDesktopService {
         return answered
     }
 
-    /** Resolves when the pane's desktop has taken in the files just offered to it, so a paste then gets them. */
-    pasteReady (pane: DesktopPane): Promise<boolean> {
-        return this.sessions.get(pane)?.files?.offerAnswered() ?? Promise.resolve(true)
-    }
-
-    /** ⌘V on the pane's desktop: offers files copied here for it (see FileTransfer.pasteClipboardFiles). */
+    /**
+     * ⌘V or Ctrl+V on the pane's desktop: offers files copied here for it and pastes them once the remote has them (see
+     * FileTransfer.pasteClipboardFiles). False when there are none to offer, and the keys go to the remote.
+     */
     pasteClipboardFiles (pane: DesktopPane): boolean {
         const session = this.sessions.get(pane)
-        return !!session?.files && this.isConnected(pane) && !session.viewOnly && session.files.pasteClipboardFiles()
+        if (!session?.files || !this.isConnected(pane) || session.viewOnly) {
+            return false
+        }
+        // (pressed again before the remote has them: that paste is still to come)
+        if (session.files.pasteWaiting()) {
+            return true
+        }
+        if (!session.files.pasteClipboardFiles()) {
+            return false
+        }
+        this.pasteOffered(pane, session, 'files copied here')
+        return true
     }
 
     /** Status log of the pane's desktop session (for tests and troubleshooting). */
