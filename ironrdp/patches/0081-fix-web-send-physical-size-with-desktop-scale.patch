@@ -1,0 +1,375 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: johnsu <1093994+johnsu@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 10:44:22 -0800
+Subject: [PATCH] fix(web): send a physical size with the desktop scale (#2625)
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The web client sent its desktop scale factor at connect with a physical
+size of zero, which MS-RDPBCGR 2.2.1.3.2 has the server ignore: a
+desktopPhysicalWidth or desktopPhysicalHeight under 10 mm or over 10,000
+mm "MUST be ignored". The specification does not say that the scale
+factor is then ignored too, but Windows Server 2025 behaved that way: it
+reconnected a disconnected session at the scale of its previous client,
+so a session last connected at 125% stayed at 125% for a client asking
+for 100%.
+
+With `desktop_scale_factor` set, the client now sends the size its
+desktop's pixels have at that scale, at 96 pixels to the inch for 100%
+(mm = pixels × 25.4 / (96 × scale / 100)), rounded and clamped into 10
+to 10,000 mm:
+
+- in Client Core Data (MS-RDPBCGR 2.2.1.3.2);
+- with a `monitor_layout`, for each monitor in Client Monitor Extended
+Data (MS-RDPBCGR 2.2.1.3.10), with its orientation and the same desktop
+and device scale factors;
+- in a Display Control monitor layout (MS-RDPEDISP 2.2.2.2.1) that
+`resize` is given a scale factor but no physical size for. A physical
+size the caller gives is sent as given.
+
+The device scale factor is unchanged, and a session without
+`desktop_scale_factor` still sends a physical size of zero.
+
+Tested against a Windows Server 2025 RemoteApp session: reconnecting the
+same session at 125% and then at 100% now follows each client's scale,
+where it used to keep the first. `display_config.cjs` checks the sizes
+sent in Client Core Data and Client Monitor Extended Data, and unit
+tests cover the conversion, its clamping and the Display Control layout.
+
+(cherry picked from commit 530d84343191e7778375c031d5dd926f70c903ff)
+---
+ crates/ironrdp-web/src/display_scale.rs     | 170 ++++++++++++++++++++
+ crates/ironrdp-web/src/lib.rs               |   1 +
+ crates/ironrdp-web/src/session.rs           |  14 +-
+ crates/ironrdp-web/tests/display_config.cjs |  51 ++++++
+ 4 files changed, 230 insertions(+), 6 deletions(-)
+ create mode 100644 crates/ironrdp-web/src/display_scale.rs
+
+diff --git a/crates/ironrdp-web/src/display_scale.rs b/crates/ironrdp-web/src/display_scale.rs
+new file mode 100644
+index 00000000..3640971a
+--- /dev/null
++++ b/crates/ironrdp-web/src/display_scale.rs
+@@ -0,0 +1,170 @@
++//! The physical size sent with the desktop scale factor.
++//!
++//! The connector sends a physical size of zero unless given one, which [MS-RDPBCGR] 2.2.1.3.2 has the server ignore.
++//! Sent zero, Windows Server 2025 reconnected a session at its previous client's scale, not the one asked for.
++//! The client therefore sends the size its desktop's pixels have at the requested scale.
++//!
++//! [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/00f1da4a-ee9c-421a-852f-c19f92343d73
++
++use ironrdp::connector;
++use ironrdp::displaycontrol::pdu::{DeviceScaleFactor, MonitorLayoutEntry};
++use ironrdp::pdu::gcc;
++
++/// The smallest physical size a server honors, in millimeters.
++const MIN_PHYSICAL_MM: u32 = 10;
++
++/// The largest physical size a server honors, in millimeters.
++const MAX_PHYSICAL_MM: u32 = 10_000;
++
++/// Requests `desktop_scale_factor` in `config`, with the device scale factor that makes it valid.
++///
++/// The desktop's physical size at that scale goes in Client Core Data.
++/// With a monitor layout, each monitor's physical size, orientation and scale also go in [Client Monitor Extended Data].
++/// Call it once `config` holds the desktop size and monitor layout it connects with.
++///
++/// [Client Monitor Extended Data]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/dfaf8842-c20c-4626-bd3b-8b7d0463bc0f
++pub(crate) fn set_desktop_scale_factor(config: &mut connector::Config, desktop_scale_factor: u32) {
++    let device_scale_factor = DeviceScaleFactor::from_desktop_scale_factor(desktop_scale_factor).value();
++
++    config.desktop_scale_factor = desktop_scale_factor;
++    config.device_scale_factor = Some(device_scale_factor);
++    config.desktop_physical_size = Some(physical_size(
++        u32::from(config.desktop_size.width),
++        u32::from(config.desktop_size.height),
++        desktop_scale_factor,
++    ));
++    config.monitor_extended_layout = config
++        .monitor_layout
++        .as_ref()
++        .map(|layout| gcc::ClientMonitorExtendedData {
++            extended_monitors_info: layout
++                .monitors
++                .iter()
++                .map(|monitor| {
++                    let (width, height) = monitor_size(monitor);
++                    let (physical_width, physical_height) = physical_size(width, height, desktop_scale_factor);
++                    gcc::ExtendedMonitorInfo {
++                        physical_width,
++                        physical_height,
++                        orientation: if width < height {
++                            gcc::MonitorOrientation::Portrait
++                        } else {
++                            gcc::MonitorOrientation::Landscape
++                        },
++                        desktop_scale_factor,
++                        device_scale_factor,
++                    }
++                })
++                .collect(),
++        });
++}
++
++/// The physical size of a Display Control monitor layout.
++///
++/// Returns `given`, or else the size `width` by `height` pixels have at `scale_factor`.
++pub(crate) fn layout_physical_size(
++    width: u32,
++    height: u32,
++    scale_factor: Option<u32>,
++    given: Option<(u32, u32)>,
++) -> Option<(u32, u32)> {
++    given.or_else(|| scale_factor.map(|scale_factor| physical_size(width, height, scale_factor)))
++}
++
++/// The size in millimeters of `width` by `height` pixels at `desktop_scale_factor` percent.
++///
++/// An inch is 96 pixels at 100%, so a side is `pixels * 25.4 / (96 * scale / 100)` millimeters, rounded to the nearest.
++/// The scale is clamped as a Display Control layout clamps it, which also keeps the divisor above zero.
++/// The size is clamped into the 10 to 10,000 mm a server honors.
++fn physical_size(width: u32, height: u32, desktop_scale_factor: u32) -> (u32, u32) {
++    let pixels_per_100_inches = 96 * u64::from(MonitorLayoutEntry::adjust_desktop_scale_factor(desktop_scale_factor));
++    let millimeters = |pixels: u32| {
++        // At most u32::MAX * 2540 + 24_000, well within u64.
++        let rounded = (u64::from(pixels) * 2540 + pixels_per_100_inches / 2) / pixels_per_100_inches;
++        let clamped = rounded.clamp(u64::from(MIN_PHYSICAL_MM), u64::from(MAX_PHYSICAL_MM));
++        u32::try_from(clamped).unwrap_or(MAX_PHYSICAL_MM)
++    };
++    (millimeters(width), millimeters(height))
++}
++
++/// The size in pixels of a Client Monitor Data monitor, whose bounds are inclusive.
++fn monitor_size(monitor: &gcc::Monitor) -> (u32, u32) {
++    let side = |low: i32, high: i32| high.abs_diff(low).saturating_add(1);
++    (side(monitor.left, monitor.right), side(monitor.top, monitor.bottom))
++}
++
++#[cfg(test)]
++mod tests {
++    use ironrdp::displaycontrol::pdu::{DisplayControlMonitorLayout, DisplayControlPdu};
++
++    use super::*;
++
++    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
++    #[cfg_attr(not(target_arch = "wasm32"), test)]
++    fn the_physical_size_is_that_of_the_pixels_at_the_scale() {
++        // oracle: reference Windows counts 96 pixels to the inch at 100%; the sizes are hand-derived
++        // as pixels * 25.4 / (96 * scale / 100), rounded.
++        // https://learn.microsoft.com/en-us/windows/win32/learnwin32/dpi-and-device-independent-pixels
++        for (pixels, scale, expected) in [
++            ((1920, 1080), 100, (508, 286)),
++            ((2400, 1350), 125, (508, 286)),
++            ((3840, 2160), 200, (508, 286)),
++            ((1366, 768), 100, (361, 203)),
++            ((1920, 1080), 125, (406, 229)),
++            ((2560, 1440), 150, (452, 254)),
++            ((3840, 2400), 300, (339, 212)),
++        ] {
++            assert_eq!(
++                physical_size(pixels.0, pixels.1, scale),
++                expected,
++                "{pixels:?} at {scale}%"
++            );
++        }
++    }
++
++    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
++    #[cfg_attr(not(target_arch = "wasm32"), test)]
++    fn the_physical_size_stays_within_what_a_server_honors() {
++        // oracle: spec MS-RDPBCGR §2.2.1.3.2 and MS-RDPEDISP §2.2.2.2.1 ignore a physical size outside 10 to 10,000 mm.
++        assert_eq!(physical_size(0, 20, 500), (10, 10));
++        assert_eq!(physical_size(40_000, u32::MAX, 100), (10_000, 10_000));
++    }
++
++    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
++    #[cfg_attr(not(target_arch = "wasm32"), test)]
++    fn a_scale_out_of_range_is_measured_at_the_scale_display_control_sends() {
++        // oracle: reference crates/ironrdp-displaycontrol/src/pdu/mod.rs - a layout's scale is sent clamped
++        // into 100 to 500 by MonitorLayoutEntry::adjust_desktop_scale_factor.
++        assert_eq!(physical_size(1920, 1080, 0), (508, 286));
++        assert_eq!(physical_size(3840, 2160, 900), physical_size(3840, 2160, 500));
++    }
++
++    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
++    #[cfg_attr(not(target_arch = "wasm32"), test)]
++    fn a_layout_without_a_physical_size_takes_the_one_its_scale_implies() {
++        // oracle: hand-derived as in the_physical_size_is_that_of_the_pixels_at_the_scale.
++        assert_eq!(layout_physical_size(1920, 1080, Some(125), None), Some((406, 229)));
++        // oracle: mutant replacing a physical size the caller gave.
++        assert_eq!(
++            layout_physical_size(1920, 1080, Some(125), Some((300, 200))),
++            Some((300, 200))
++        );
++        // oracle: mutant inventing a physical size for a layout without a scale.
++        assert_eq!(layout_physical_size(1920, 1080, None, None), None);
++    }
++
++    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
++    #[cfg_attr(not(target_arch = "wasm32"), test)]
++    fn a_derived_physical_size_reaches_the_display_control_layout() {
++        // oracle: spec MS-RDPEDISP §2.2.2.2.1 defines PhysicalWidth and PhysicalHeight, decoded as the server reads them.
++        let physical = layout_physical_size(2880, 1620, Some(150), None);
++        let layout = DisplayControlMonitorLayout::new_single_primary_monitor(2880, 1620, Some(150), physical).unwrap();
++        let bytes = ironrdp_core::encode_vec(&DisplayControlPdu::from(layout)).unwrap();
++        let DisplayControlPdu::MonitorLayout(decoded) = ironrdp_core::decode::<DisplayControlPdu>(&bytes).unwrap()
++        else {
++            panic!("expected a monitor layout");
++        };
++
++        assert_eq!(decoded.monitors()[0].physical_dimensions(), Some((508, 286)));
++    }
++}
+diff --git a/crates/ironrdp-web/src/lib.rs b/crates/ironrdp-web/src/lib.rs
+index 7598da32..476ac897 100644
+--- a/crates/ironrdp-web/src/lib.rs
++++ b/crates/ironrdp-web/src/lib.rs
+@@ -22,6 +22,7 @@ mod canvas;
+ mod clipboard;
+ mod credentials;
+ mod cursor;
++mod display_scale;
+ mod drive;
+ mod shared_drive;
+ mod entra;
+diff --git a/crates/ironrdp-web/src/session.rs b/crates/ironrdp-web/src/session.rs
+index e41c0222..bb345538 100644
+--- a/crates/ironrdp-web/src/session.rs
++++ b/crates/ironrdp-web/src/session.rs
+@@ -32,7 +32,6 @@ use ironrdp::connector::connection_activation::ConnectionActivationState;
+ use ironrdp::connector::credssp::{KdcResolution, KerberosConfig};
+ use ironrdp::connector::{self, ClientConnector};
+ use ironrdp::displaycontrol::client::DisplayControlClient;
+-use ironrdp::displaycontrol::pdu::DeviceScaleFactor;
+ use ironrdp::dvc::DrdynvcClient;
+ use ironrdp::graphics::image_processing::PixelFormat;
+ use ironrdp::pdu::input::fast_path::FastPathInputEvent;
+@@ -707,10 +706,6 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
+             config.performance_flags = performance_flags;
+         }
+ 
+-        if let Some(factor) = self.0.borrow().desktop_scale_factor {
+-            config.desktop_scale_factor = factor;
+-            config.device_scale_factor = Some(DeviceScaleFactor::from_desktop_scale_factor(factor).value());
+-        }
+         if let (Some(depth), Some(bitmap)) = (self.0.borrow().color_depth, config.bitmap.as_mut()) {
+             bitmap.color_depth = depth;
+         }
+@@ -723,6 +718,10 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
+                 monitors: layout.monitors,
+             });
+         }
++        // After the monitor layout, whose desktop the physical size sent with the scale measures.
++        if let Some(factor) = self.0.borrow().desktop_scale_factor {
++            crate::display_scale::set_desktop_scale_factor(&mut config, factor);
++        }
+ 
+         let (input_events_tx, input_events_rx) = mpsc::unbounded();
+ 
+@@ -1830,13 +1829,16 @@ impl iron_remote_desktop::Session for Session {
+         physical_width: Option<u32>,
+         physical_height: Option<u32>,
+     ) {
++        let given = physical_width.and_then(|width| physical_height.map(|height| (width, height)));
++        // UNTESTED: no test calls `resize`; `display_scale::layout_physical_size` is tested.
++        let physical_size = crate::display_scale::layout_physical_size(width, height, scale_factor, given);
+         if self
+             .input_events_tx
+             .unbounded_send(RdpInputEvent::Resize {
+                 width,
+                 height,
+                 scale_factor,
+-                physical_size: physical_width.and_then(|width| physical_height.map(|height| (width, height))),
++                physical_size,
+             })
+             .is_err()
+         {
+diff --git a/crates/ironrdp-web/tests/display_config.cjs b/crates/ironrdp-web/tests/display_config.cjs
+index ab1eb309..959fdc5b 100644
+--- a/crates/ironrdp-web/tests/display_config.cjs
++++ b/crates/ironrdp-web/tests/display_config.cjs
+@@ -85,6 +85,7 @@ async function clientCore(t, extensions, desktopSize) {
+     const core = frame.subarray(offset, offset + length);
+     assert.equal(core.length, length);
+     let monitorLayout = null;
++    let monitorAttributes = null;
+     for (let position = offset; position + 4 <= frame.length; ) {
+         const type = frame.readUInt16LE(position);
+         if (type < 0xc001 || 0xc00a < type) break;
+@@ -106,6 +107,18 @@ async function clientCore(t, extensions, desktopSize) {
+                 );
+             }
+         }
++        if (type === 0xc008) {
++            const block = frame.subarray(position, position + blockLength);
++            const size = block.readUInt32LE(8);
++            const count = block.readUInt32LE(12);
++            assert.equal(size, 20);
++            assert.equal(blockLength, 16 + count * size);
++            monitorAttributes = [];
++            for (let i = 0; i < count; i++) {
++                const start = 16 + i * size;
++                monitorAttributes.push([0, 4, 8, 12, 16].map((field) => block.readUInt32LE(start + field)));
++            }
++        }
+         position += blockLength;
+     }
+     // oracle: spec MS-RDPBCGR §2.2.1.3.2 defines these fields and the 32-bpp flag.
+@@ -116,10 +129,12 @@ async function clientCore(t, extensions, desktopSize) {
+         desktopHeight: core.readUInt16LE(10),
+         keyboardLayout: core.readUInt32LE(16),
+         clientName: core.subarray(24, 56).toString('utf16le').split('\0')[0],
++        desktopPhysicalSize: [core.readUInt32LE(216), core.readUInt32LE(220)],
+         desktopScale: core.readUInt32LE(226),
+         deviceScale: core.readUInt32LE(230),
+         colorDepth: wants32Bpp ? 32 : highColorDepth,
+         monitorLayout,
++        monitorAttributes,
+     };
+ }
+ 
+@@ -140,6 +155,42 @@ for (const [desktopScale, deviceScale] of [
+     });
+ }
+ 
++for (const [desktopSize, desktopScale, physicalSize] of [
++    [[1920, 1080], 100, [508, 286]],
++    [[2400, 1350], 125, [508, 286]],
++    [[1920, 1080], 125, [406, 229]],
++    [[2560, 1440], 150, [452, 254]],
++    [[3840, 2400], 300, [339, 212]],
++]) {
++    test(`desktop scale ${desktopScale} sends the physical size of ${desktopSize.join('x')}`, { timeout: 5000 }, async (t) => {
++        // oracle: spec MS-RDPBCGR §2.2.1.3.2 ignores a physical size outside 10 to 10,000 mm.
++        // oracle: reference Windows counts 96 pixels to the inch at 100%; the sizes are hand-derived
++        // as pixels * 25.4 / (96 * scale / 100), rounded.
++        // https://learn.microsoft.com/en-us/windows/win32/learnwin32/dpi-and-device-independent-pixels
++        const core = await clientCore(t, [['desktop_scale_factor', desktopScale]], desktopSize);
++        assert.deepEqual(core.desktopPhysicalSize, physicalSize);
++        assert.equal(core.desktopScale, desktopScale);
++    });
++}
++
++test('a monitor layout with a desktop scale sends the physical size and scale of each monitor', { timeout: 5000 }, async (t) => {
++    // oracle: spec MS-RDPBCGR §2.2.1.3.10 sends one TS_MONITOR_ATTRIBUTES (§2.2.1.3.10.1) per monitor
++    // of Client Monitor Data, in its order.
++    // oracle: reference Windows counts 96 pixels to the inch at 100%; the sizes are hand-derived
++    // as pixels * 25.4 / (96 * scale / 100), rounded.
++    const layout = [0, 0, 2879, 1619, 1, 2880, 0, 4319, 2559, 0];
++    const core = await clientCore(t, [
++        ['monitor_layout', layout],
++        ['desktop_scale_factor', 150],
++    ]);
++    assert.deepEqual(core.desktopPhysicalSize, [762, 452]);
++    // physicalWidth, physicalHeight, orientation, desktopScaleFactor, deviceScaleFactor
++    assert.deepEqual(core.monitorAttributes, [
++        [508, 286, 0, 150, 140],
++        [254, 452, 90, 150, 140],
++    ]);
++});
++
+ for (const [name, invalid] of [
+     ['below the range', 99],
+     ['above the range', 501],

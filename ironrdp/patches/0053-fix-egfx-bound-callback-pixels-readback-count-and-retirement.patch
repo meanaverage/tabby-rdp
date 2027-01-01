@@ -5,20 +5,20 @@ Subject: [PATCH] fix(egfx): bound callback pixels and readback concurrency and
  retire ended streams promptly
 
 ---
- crates/ironrdp-egfx/src/client.rs                  |  56 +++++++--
- crates/ironrdp-session/src/active_stage.rs         |   7 ++
- .../tests/egfx/external_h264.rs                    |  24 ++++
- crates/ironrdp-web/src/h264.rs                     |  92 +++++++++++++-
- crates/ironrdp-web/src/session.rs                  |  18 ++-
- .../src/H264Decoder.test.ts                        | 136 ++++++++++++++++++++-
- .../iron-remote-desktop-rdp/src/H264Decoder.ts     |  81 ++++++++++--
+ crates/ironrdp-egfx/src/client/mod.rs         |  56 ++++++--
+ crates/ironrdp-session/src/active_stage.rs    |   7 +
+ .../tests/egfx/external_h264.rs               |  24 ++++
+ crates/ironrdp-web/src/external_h264.rs       |  92 +++++++++++-
+ crates/ironrdp-web/src/session.rs             |  18 ++-
+ .../src/H264Decoder.test.ts                   | 136 +++++++++++++++++-
+ .../src/H264Decoder.ts                        |  81 +++++++++--
  7 files changed, 381 insertions(+), 33 deletions(-)
 
-diff --git a/crates/ironrdp-egfx/src/client.rs b/crates/ironrdp-egfx/src/client.rs
-index 0ee75f6f..19c87bfe 100644
---- a/crates/ironrdp-egfx/src/client.rs
-+++ b/crates/ironrdp-egfx/src/client.rs
-@@ -735,6 +735,13 @@ impl GraphicsPipelineClient {
+diff --git a/crates/ironrdp-egfx/src/client/mod.rs b/crates/ironrdp-egfx/src/client/mod.rs
+index 4a2705cc..4f9ef75d 100644
+--- a/crates/ironrdp-egfx/src/client/mod.rs
++++ b/crates/ironrdp-egfx/src/client/mod.rs
+@@ -755,6 +755,13 @@ impl GraphicsPipelineClient {
          frames
      }
  
@@ -32,7 +32,7 @@ index 0ee75f6f..19c87bfe 100644
      /// Hands back a frame from [`Self::take_h264_frames`], and processes what waited for it.
      ///
      /// `pixels` holds RGBA8888 for each of the frame's regions in turn, row-major and tightly packed; `None` means
-@@ -1464,11 +1471,7 @@ impl GraphicsPipelineClient {
+@@ -1660,11 +1667,7 @@ impl GraphicsPipelineClient {
                  surface_id,
                  width, height, "Refusing a surface larger than the compositor holds"
              );
@@ -45,7 +45,7 @@ index 0ee75f6f..19c87bfe 100644
              return;
          }
  
-@@ -1491,16 +1494,23 @@ impl GraphicsPipelineClient {
+@@ -1687,16 +1690,23 @@ impl GraphicsPipelineClient {
      }
  
      fn handle_delete_surface(&mut self, surface_id: u16) {
@@ -73,7 +73,7 @@ index 0ee75f6f..19c87bfe 100644
      }
  
      /// Frees the decoder serving `surface_id`'s H.264 stream, which ends with the surface.
-@@ -4183,11 +4193,37 @@ mod tests {
+@@ -4472,11 +4482,37 @@ mod tests {
              updates: Arc::clone(&updates),
              unhandled: Arc::new(Mutex::new(0)),
          });
@@ -113,7 +113,7 @@ index 0ee75f6f..19c87bfe 100644
      /// A difference tile sent once the surface is accepted again has no reference.
      // oracle: mutant skipping a refused surface's update without discarding its earlier tile state
 diff --git a/crates/ironrdp-session/src/active_stage.rs b/crates/ironrdp-session/src/active_stage.rs
-index 7b9c0e2c..1fcfa1a0 100644
+index ef5ae3c9..7ca44218 100644
 --- a/crates/ironrdp-session/src/active_stage.rs
 +++ b/crates/ironrdp-session/src/active_stage.rs
 @@ -444,6 +444,13 @@ impl ActiveStage {
@@ -162,10 +162,10 @@ index 9229e92e..16d6e74b 100644
 +        assert!(client.take_ended_h264_surfaces().is_empty());
 +    }
 +}
-diff --git a/crates/ironrdp-web/src/h264.rs b/crates/ironrdp-web/src/h264.rs
+diff --git a/crates/ironrdp-web/src/external_h264.rs b/crates/ironrdp-web/src/external_h264.rs
 index 1318ff0b..4721ce0c 100644
---- a/crates/ironrdp-web/src/h264.rs
-+++ b/crates/ironrdp-web/src/h264.rs
+--- a/crates/ironrdp-web/src/external_h264.rs
++++ b/crates/ironrdp-web/src/external_h264.rs
 @@ -14,6 +14,9 @@
  //!
  //! [`GraphicsPipelineClient::with_external_h264`]: ironrdp_egfx::client::GraphicsPipelineClient::with_external_h264
@@ -294,27 +294,27 @@ index 1318ff0b..4721ce0c 100644
 +    }
 +}
 diff --git a/crates/ironrdp-web/src/session.rs b/crates/ironrdp-web/src/session.rs
-index 9bf992fd..99192190 100644
+index 06854de2..e41c0222 100644
 --- a/crates/ironrdp-web/src/session.rs
 +++ b/crates/ironrdp-web/src/session.rs
-@@ -953,6 +953,7 @@ pub(crate) enum RdpInputEvent {
+@@ -1059,6 +1059,7 @@ pub(crate) enum RdpInputEvent {
          id: u32,
          pixels: Option<Vec<u8>>,
          error: Option<String>,
-+        reservation: Option<crate::h264::PixelReservation>,
++        reservation: Option<crate::external_h264::PixelReservation>,
      },
      FastPath(FastPathInputEvents),
      Resize {
-@@ -1367,7 +1368,7 @@ impl iron_remote_desktop::Session for Session {
-                         RdpInputEvent::CameraUplink(uplink) => {
-                             vec![ActiveStageOutput::ResponseFrame(active_stage.encode_dvc_messages(uplink.into_messages())?)]
+@@ -1542,7 +1543,7 @@ impl iron_remote_desktop::Session for Session {
+                                 _ => Vec::new(),
+                             }
                          }
 -                        RdpInputEvent::H264Decoded { id, pixels, error } => {
 +                        RdpInputEvent::H264Decoded { id, pixels, error, reservation: _reservation } => {
                              if let Some(error) = error {
                                  return Err(anyhow::anyhow!("H.264 decoding failed: {error}").into());
                              }
-@@ -1408,13 +1409,19 @@ impl iron_remote_desktop::Session for Session {
+@@ -1589,13 +1590,19 @@ impl iron_remote_desktop::Session for Session {
              // so `gui.draw` never blits post-reset regions onto stale canvas bounds; only the
              // size decision (`canvas_resize`) is unit-tested, not the loop placement.
              // Check dynamic resize against an EGFX-capable server when changing this loop.
@@ -335,7 +335,7 @@ index 9bf992fd..99192190 100644
              }
  
              for out in outputs {
-@@ -1571,7 +1578,12 @@ impl iron_remote_desktop::Session for Session {
+@@ -1694,7 +1701,12 @@ impl iron_remote_desktop::Session for Session {
                                  drop(image);
                                  ensure_framebuffer_allocatable(desktop_size)?;
                                  image = DecodedImage::new(PixelFormat::RgbA32, desktop_size.width, desktop_size.height);

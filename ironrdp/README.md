@@ -1,9 +1,8 @@
 # IronRDP, patched
 
 tabby-rdp's remote desktop is [IronRDP](https://github.com/Devolutions/IronRDP)'s web client (Rust compiled to
-WebAssembly, plus its `iron-remote-desktop` web component), bundled in `vendor/`. The base is the November 23, 2026 web release, built from IronRDP commit `475e5d53`
-([web component 0.12.0 and RDP backend 0.8.0](https://github.com/Devolutions/IronRDP/pull/2507),
-[official npm publish run](https://github.com/Devolutions/IronRDP/actions/runs/45252148428)).
+WebAssembly, plus its `iron-remote-desktop` web component), bundled in `vendor/`. The base is the December 8, 2026 release of
+[web component 0.12.1 and RDP backend 0.9.0](https://github.com/Devolutions/IronRDP/commit/ff5fdbd89bbe780938d48e61d8b8b936c7544555).
 The patches add Tabby's desktop integration and resource limits.
 
 `vendor/` is built from IronRDP at [`BASE_COMMIT`](BASE_COMMIT) with the patches in [`patches/`](patches) applied in
@@ -33,25 +32,67 @@ module is shared, the instance is not. The build uses TypeScript's parser from t
 dependencies. No new Rust patch or WASM rebuild is needed for this factory. See [prototype notes](../docs/wasm-isolation-prototype.md)
 for measurements, checks and remaining live tests.
 
-## The patches
+## Moving to web 0.12.1
 
-| # | Patch | Why | Upstream |
-|---|---|---|---|
-| 2 | **fix(web): fit the canvas to the host element** | The component sized itself to the browser window. Embedded in anything smaller (a tab pane, a split), it was cropped. | [#2006](https://github.com/Devolutions/IronRDP/pull/2006) |
-| 5 | **Keep per-session EGFX selection and canvas resize notifications** | Use upstream EGFX and canvas synchronization, with a host override for bitmap-only sessions and a callback after backing-store resizes. | [#2394](https://github.com/Devolutions/IronRDP/pull/2394) supplies the core and canvas synchronization. |
-| 7 | **feat(web): microphone redirection (AUDIO_INPUT) through an `audioInput` callback** | The web client couldn't redirect a microphone. With an `audioInput(callback)` extension it advertises audio capture and serves the AUDIO_INPUT channel with `ironrdp-rdpeai`'s client, a fresh one each time the server opens it; the callback hears `open` (the format) and `close`, and JavaScript pushes 16-bit PCM back with `audioInputData`. | Not submitted yet; the sound prerequisite [#2020](https://github.com/Devolutions/IronRDP/pull/2020) has merged |
-| 8 | **feat(web): H.264 in the graphics pipeline, decoded by WebCodecs** | Everything EGFX carried was decoded in WebAssembly. An `h264Decoder` extension advertises the H.264 capability sets (V10.7 down to V10, which Windows needs, and V8.1 with AVC420) and hands the frames to the browser's `VideoDecoder` (`WebCodecsH264Decoder`); ironrdp-egfx gains external decoding (frames applied and acknowledged in order; AVC444 shown as its YUV420 main view) and bitstream fixes for platform decoders (Annex B, an SPS that declares no reordering). What a frame asks to be read back is bounded by its surface (in the order the server created it): regions are clipped to it, overlapping ones are read back once as their bounding box, and nothing beyond the compositor's 256 MiB is read at all; the decoder checks regions against the picture before allocating. | Upstream WebCodecs work is tracked in [#2551](https://github.com/Devolutions/IronRDP/pull/2551) |
-| 9 | **feat(web): let the host hand `init` the WebAssembly module** | Packaging, for tabby-rdp: `init(logLevel, wasm)` passes `wasm` (URL, bytes or compiled module) to wasm-bindgen's init, so the plugin can load `vendor/ironrdp_web_bg.wasm` itself (below). Without it, nothing changes. | Not for upstream unless they want it |
-| 11 | **feat(web): let the host send key events to a session** | A session only takes keys while its canvas has the focus. `sendKeyboardEvent` on the public API is the canvas's own key path, so a host can type into a session that doesn't have it: tabby-rdp's "type into all desktops in this tab". | [#2026](https://github.com/Devolutions/IronRDP/pull/2026) |
-| 13 | **fix(web): sync the clipboard automatically for the focused session only** | Every open session polled the local clipboard and wrote its server's copies to it, so a desktop open in the background could overwrite a copy made on another. The session whose component has the keyboard focus does the syncing; a remote copy on another waits until it gets the focus. | Builds on upstream [#2345](https://github.com/Devolutions/IronRDP/pull/2345) |
-| 14 | **fix(web): read H.264 pictures correctly where WebKit ignores copyTo's format** | WebKit (Safari) ignores `copyTo`'s RGBA format and copies NV12, and ignores drawImage's source rectangle for large pictures: remote desktops showed as squashed gray or shrunk copies. The decoder checks `allocationSize` and reads through a canvas, drawing the whole picture shifted. | Not submitted yet: builds on patch 8 |
-| 15 | **feat(web): drive redirection through a JavaScript file system** | The web client had no drive redirection. A `driveRedirection(fs)` extension shares folders as drives (MS-RDPEFS): `fs` is a file system the host provides (`stat`, `list`, `open`, `read`, `write`, `truncate`, `close`, `mkdir`, `remove`, `rename`, `volume`, each returning its result or a promise), with the server's paths relative to each drive; Node-style error codes become NT statuses. The SVC processor only queues requests: a worker task serves them one at a time, awaiting the file system, and hands the responses to the session's event loop, so slow file operations don't hold up the page. Directory patterns (the server's) are matched in bounded time. Serves create (every disposition), read, write, directory listing with patterns, basic/standard/volume information, rename, delete and resize. Drive names go to the server as ANSI, which is how Windows reads them (IronRDP sent UTF-16, and Windows showed the first letter). The virtual printer can't share the session with it. | Drive-name portion: [#2342](https://github.com/Devolutions/IronRDP/pull/2342) is in the base; the JavaScript filesystem backend remains downstream |
-| 17 | **perf(web): read H.264 regions that are far apart one by one** | The decoder read a frame's regions back as their bounding box in one call; two small regions in opposite corners made that the whole picture (33 MB for a 4K frame, for eight bytes). When the box holds more than twice what the regions do, each is read on its own, straight into place. | Not submitted yet: builds on patches 8 and 14 |
-| 18 | **fix(svc): bound all static channel reassembly paths** | Limit declared and buffered message sizes before allocating, including compressed and unfragmented compatibility messages; grow buffers fallibly and release them on errors. | Not submitted yet |
-| 19 | **fix(dvc): bound per-channel and aggregate reassembly** | Reserve each incomplete message's declared size against one aggregate budget, enforce channel-specific limits, and release the reservation on completion, replacement, or close. | Not submitted yet |
-| 20 | **fix(web): bound queued drive requests and bytes** | Limit queued and in-flight drive I/O to 1,024 requests and 64 MiB, including an oversized first request; return `STATUS_INSUFFICIENT_RESOURCES` when full. | Not submitted yet |
-| 27 | **fix(cliprdr): cap clipboard formats and format names** | Accept at most 1,024 formats and 1,024 code units per name; answer rejected lists with `CB_RESPONSE_FAIL` while allowing the next clipboard update. | [#2346](https://github.com/Devolutions/IronRDP/pull/2346) merged after this release. It accepts the bounded prefix of an oversized offer. |
-| 57 | **feat(web): let the host take the log lines** | Packaging, for tabby-rdp: `init(logLevel, wasm, logSink)` hands each log line (level, target, message; no time stamp) to `logSink` in place of the browser console, for the plugin's diagnostic log file. Without one, nothing changes. | Not for upstream unless they want it |
+“Fits” means the previous patch applies unchanged. “Changed” includes patches whose code moved without changing the limit. Numbers stay stable across releases.
+
+| Patch | Decision | Behavior on this base |
+|---|---|---|
+| 2 | Dropped | [#2006](https://github.com/Devolutions/IronRDP/pull/2006) measures the host element and tests the window fallback. |
+| 5 | Changed | Keep the per-session EGFX switch and canvas resize callback alongside the new codec selection. |
+| 7 | Changed | Enable microphone capture independently of the new audio playback mode and drive replies. |
+| 8 | Changed | [#2551](https://github.com/Devolutions/IronRDP/pull/2551) handles asynchronous AVC420. Keep the host decoder for AVC444 main views, ordered completion, stream retirement and the limits below. Use the session's graphics output and DVC routing paths. |
+| 9 | Changed | Adapt the module argument to the new backend imports. |
+| 11 | Fits | Forward host key events through the component. |
+| 13 | Fits | Restrict automatic clipboard sync to the focused pane. |
+| 14 | Fits | Retain the WebKit pixel conversion fallback. |
+| 15 | Changed | Keep the host filesystem worker separate from [#2472](https://github.com/Devolutions/IronRDP/pull/2472)'s request and reply API. The latter limits pending requests to 4,096 without the byte budget in patch 20. |
+| 17 | Fits | Read distant picture regions separately. |
+| 18 | Changed | Check declared and wire sizes before [#2602](https://github.com/Devolutions/IronRDP/pull/2602)'s decompression callback and decoded bytes before reassembly. Apply the sound limit on the static processor. |
+| 19 | Changed | Apply the graphics channel limit in the relocated EGFX client. Keep the aggregate reservation limit. |
+| 20 | Changed | Apply the 1,024-request and 64 MiB limits to the host worker in its own module. |
+| 25 | Changed | Use `CredsspAuth::Ntlm` for the version tests alongside the new authentication tests. |
+| 27 | Changed | Reuse [#2346](https://github.com/Devolutions/IronRDP/pull/2346)'s bounded scan. Keep its prefix behavior for servers. Clients refuse the whole oversized offer, clear stale data and accept the next copy. Count empty ANSI names too. |
+| 31 | Changed | Apply the Planar size checks in the relocated graphics client. |
+| 32 | Fits | Stream ClearCodec bands. |
+| 33 | Fits | Limit pointer dimensions. |
+| 34 | Fits | Limit the pointer cache. |
+| 35 | Fits | Bound Progressive history. |
+| 36 | Fits | Bound tile work per bitmap. |
+| 37 | Changed | Stream Progressive blocks with the release's tile size, quantization count and index checks. Corrupt the encoded index to exercise decoder rejection. |
+| 38 | Changed | Move the fallible ClearCodec conversion to the new client path. |
+| 39 | Fits | Stream residual and subcodec data. |
+| 40 | Fits | Decode NSCodec by row. |
+| 41 | Fits | Bound cumulative subcodec paint work. |
+| 42 | Changed | Apply surface admission checks in the relocated client. |
+| 43 | Changed | Limit external AVC rectangles in the relocated client. Exercise the 32 MiB queue budget with legal 65,535-rectangle pictures and held commands. |
+| 44 | Changed | Preserve the command and byte budgets alongside asynchronous picture completion. |
+| 45 | Changed | Decode incrementally in the new EGFX client. |
+| 46 | Changed | Bound frame count in the relocated message loop. |
+| 47 | Fits | Bound pending browser decoder input. |
+| 48 | Changed | Retire streams in the relocated client and host decoder module. |
+| 49 | Fits | Limit concurrent pixel readback bytes. |
+| 50 | Fits | Compute rectangle bounds iteratively. |
+| 51 | Fits | Rate-limit decoder creation. |
+| 52 | Fits | Tighten history and handle allocation failures. |
+| 53 | Changed | Account for pixel events in the host decoder module and preserve drive replies in the session loop. |
+| 54 | Fits | Bound active decoders and wait for key frames. |
+| 57 | Fits | Forward diagnostic lines to the host. |
+| 69 | Changed | Preserve the return value of invokeExtension when adding clipboard pause. |
+| 70 | Fits | Recheck pause after asynchronous reads. |
+| 72 | Changed | Keep the JavaScript-only build. Import CredentialsRequirement from source because this mode omits dist/index.d.ts. |
+| 74 | Fits | Limit active dynamic channels. |
+| 75 | Fits | Scope clipboard permission changes to the connection. |
+| 80 | Fits | Serialize remote clipboard writes across panes. |
+| 81 | Added | [#2625](https://github.com/Devolutions/IronRDP/commit/530d84343191e7778375c031d5dd926f70c903ff) supplies physical dimensions for the scale selected by the host at connect and resize. |
+| 82 | Added | [#2911](https://github.com/Devolutions/IronRDP/commit/148a65df2f089d6ee436b2519f02b5dbb81ea157) uses the supplied credentials when a server such as xrdp selects TLS after a CredSSP offer. |
+
+The RDP backend now asks for credentials through `credentialsCallback` and ignores the old account fields.
+The plugin supplies the username, password and domain through that callback when available. Older bundles use the configuration fields.
+Windows Retina sessions still need the initial `desktopScaleFactor` setting from [#188](https://github.com/meanaverage/tabby-rdp/pull/188).
+Patch 81 measures the desktop at the requested scale. It cannot infer the host's choice of scale from the pixel dimensions alone.
+
+## The patches
 
 Patch 69 carries the host clipboard-pause API from [tabby-rdp #155](https://github.com/meanaverage/tabby-rdp/pull/155), renumbered after the upstream corrections. It pauses text and pictures in both directions during view only; file permissions are enforced by the host. Patch 70 also rechecks the pause after asynchronous clipboard reads, so an in-flight manual send cannot cross a view-only transition.
 
@@ -152,10 +193,6 @@ audio, DVC and licensing regressions.
 | 56, 61 | Redact licensing material in debug formatting ([#2344](https://github.com/Devolutions/IronRDP/pull/2344)). |
 | 58 | Preserve the bitmap cache across `ResetGraphics` ([#2011](https://github.com/Devolutions/IronRDP/pull/2011)). |
 | 59, 67 | Keep Progressive tile state per surface and test cross-context refinements ([#2117](https://github.com/Devolutions/IronRDP/pull/2117)). The retained graphics patches still account for that state. |
-
-The release predates [#2006](https://github.com/Devolutions/IronRDP/pull/2006) and
-[#2346](https://github.com/Devolutions/IronRDP/pull/2346), so patches 2 and 27 carry those behaviors.
-The host keyboard API in patch 11 is still under review ([#2026](https://github.com/Devolutions/IronRDP/pull/2026)).
 
 ## Working on them
 

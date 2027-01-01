@@ -19,24 +19,24 @@ as the live channel does.
 ---
  Cargo.lock                                   |   1 +
  crates/ironrdp-capture-replay/Cargo.toml     |   1 +
- crates/ironrdp-capture-replay/src/routing.rs |  46 +++++++
+ crates/ironrdp-capture-replay/src/routing.rs |  46 +++++
  crates/ironrdp-cliprdr/src/lib.rs            |  13 ++
  crates/ironrdp-dvc/src/client.rs             |   2 +-
- crates/ironrdp-dvc/src/lib.rs                |   8 ++
+ crates/ironrdp-dvc/src/lib.rs                |   8 +
  crates/ironrdp-dvc/src/server.rs             |   3 +-
  crates/ironrdp-rdpsnd/src/client.rs          |   4 +
- crates/ironrdp-rdpsnd/src/lib.rs             |   9 ++
- crates/ironrdp-rdpsnd/src/server.rs          |   4 +
- crates/ironrdp-svc/src/lib.rs                |  74 ++++++++--
- crates/ironrdp-svc/tests/transport_limits.rs |  46 ++++++-
- crates/ironrdp-testsuite-core/tests/svc.rs   | 193 ++++++++++++++++++++++++++-
- 13 files changed, 382 insertions(+), 22 deletions(-)
+ crates/ironrdp-rdpsnd/src/lib.rs             |   9 +
+ crates/ironrdp-rdpsnd/src/server.rs          |   2 +
+ crates/ironrdp-svc/src/lib.rs                |  90 +++++++--
+ crates/ironrdp-svc/tests/transport_limits.rs |  46 ++++-
+ crates/ironrdp-testsuite-core/tests/svc.rs   | 193 ++++++++++++++++++-
+ 13 files changed, 394 insertions(+), 24 deletions(-)
 
 diff --git a/Cargo.lock b/Cargo.lock
-index 98ce8b08..7ef8d55a 100644
+index d6596386..3fc11d75 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -2810,6 +2810,7 @@ version = "0.0.0"
+@@ -2816,6 +2816,7 @@ version = "0.0.0"
  dependencies = [
   "aes-gcm 0.10.3",
   "hmac 0.12.1",
@@ -128,7 +128,7 @@ index 678e1224..80fc9cc1 100644
      fn streams_graphics_updates_in_capture_order() {
          let mut router = ReplayRouter::new(activation()).unwrap();
 diff --git a/crates/ironrdp-cliprdr/src/lib.rs b/crates/ironrdp-cliprdr/src/lib.rs
-index 083ace4c..6cd86e1c 100644
+index 9350e058..05467020 100644
 --- a/crates/ironrdp-cliprdr/src/lib.rs
 +++ b/crates/ironrdp-cliprdr/src/lib.rs
 @@ -451,6 +451,15 @@ macro_rules! reject_file_contents_request {
@@ -191,10 +191,10 @@ index 31ec81c6..11229a09 100644
  /// This means a message that is ready to be wrapped in [`pdu::DataFirstPdu`] and [`pdu::DataPdu`] PDUs
  /// (being split into multiple of such PDUs if necessary).
 diff --git a/crates/ironrdp-dvc/src/server.rs b/crates/ironrdp-dvc/src/server.rs
-index 294a9560..5bb934c1 100644
+index 74fd9ac2..4dc532c7 100644
 --- a/crates/ironrdp-dvc/src/server.rs
 +++ b/crates/ironrdp-dvc/src/server.rs
-@@ -567,13 +567,14 @@ impl SvcProcessor for DrdynvcServer {
+@@ -593,13 +593,14 @@ impl SvcProcessor for DrdynvcServer {
      /// The room above the dynamic channel limit, the largest static channel chunk, lets a message sent unfragmented,
      /// against the specification, reach [`Self::process`] and close only its channel, as it does for a client that
      /// fragments its messages at that chunk length instead of at 1,600 bytes.
@@ -243,22 +243,20 @@ index 9580f113..d84aabd7 100644
 +/// [MS-RDPEA]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpea/bea2d5cf-e3b9-4419-92e5-0e074ff9bc5b
 +const MAX_MESSAGE_SIZE: usize = 1024 * 1024;
 diff --git a/crates/ironrdp-rdpsnd/src/server.rs b/crates/ironrdp-rdpsnd/src/server.rs
-index 181427ef..6496b0fa 100644
+index 777acfbd..954cda57 100644
 --- a/crates/ironrdp-rdpsnd/src/server.rs
 +++ b/crates/ironrdp-rdpsnd/src/server.rs
-@@ -510,6 +510,10 @@ impl SvcProcessor for RdpsndServer {
-         CompressionCondition::Never
-     }
+@@ -902,6 +902,8 @@ impl RdpsndServer {
+ impl_as_any!(RdpsndServer);
  
-+    fn max_message_size(&self) -> Option<usize> {
-+        Some(crate::MAX_MESSAGE_SIZE)
-+    }
+ impl SvcProcessor for RdpsndServer {
++    fn max_message_size(&self) -> Option<usize> { Some(crate::MAX_MESSAGE_SIZE) }
 +
-     fn process(&mut self, payload: &[u8]) -> PduResult<Vec<SvcMessage>> {
-         let pdu = pdu::ClientAudioOutputPdu::decode(&mut ReadCursor::new(payload)).map_err(|e| decode_err!(e))?;
-         let msg = match self.state {
+     fn channel_name(&self) -> ChannelName {
+         Self::NAME
+     }
 diff --git a/crates/ironrdp-svc/src/lib.rs b/crates/ironrdp-svc/src/lib.rs
-index c676f8cc..13a843e1 100644
+index 72ca28cc..88bdc61c 100644
 --- a/crates/ironrdp-svc/src/lib.rs
 +++ b/crates/ironrdp-svc/src/lib.rs
 @@ -40,6 +40,14 @@ pub type StaticChannelId = u16;
@@ -276,29 +274,24 @@ index c676f8cc..13a843e1 100644
  /// SVC data to be sent to the server. See [`SvcMessage`] for more information.
  /// Usually returned by the channel-specific methods.
  pub struct SvcProcessorMessages<P: SvcProcessor> {
-@@ -148,12 +156,16 @@ pub struct StaticVirtualChannel {
+@@ -151,11 +159,15 @@ pub struct StaticVirtualChannel {
  
  impl StaticVirtualChannel {
      pub fn new<T: SvcProcessor + 'static>(channel_processor: T) -> Self {
--        let mut chunk_processor = ChunkProcessor::new();
--        chunk_processor.max_message_size = channel_processor.max_message_size();
--        Self {
 +        Self::new_in_set(channel_processor, None)
 +    }
 +
 +    fn new_in_set<T: SvcProcessor + 'static>(channel_processor: T, set_limit: Option<usize>) -> Self {
-+        let mut channel = Self {
+         let mut channel = Self {
              channel_processor: Box::new(channel_processor),
--            chunk_processor,
--        }
-+            chunk_processor: ChunkProcessor::new(),
-+        };
+             chunk_processor: ChunkProcessor::new(),
+         };
+-        channel.apply_set_max_message_size(None);
 +        channel.apply_set_max_message_size(set_limit);
-+        channel
+         channel
      }
  
-     pub fn channel_name(&self) -> ChannelName {
-@@ -162,7 +174,13 @@ impl StaticVirtualChannel {
+@@ -165,7 +177,13 @@ impl StaticVirtualChannel {
  
      /// Bounds this channel's messages by `max_message_size` unless its processor sets a limit of its own.
      fn apply_set_max_message_size(&mut self, max_message_size: Option<usize>) {
@@ -313,16 +306,16 @@ index c676f8cc..13a843e1 100644
      }
  
      pub fn compression_condition(&self) -> CompressionCondition {
-@@ -180,6 +198,8 @@ impl StaticVirtualChannel {
+@@ -183,6 +201,8 @@ impl StaticVirtualChannel {
  
      /// Processes a payload received on the virtual channel. Returns a vector of PDUs to be sent back
      /// to the server. If no PDUs are to be sent, an empty vector is returned.
 +    ///
 +    /// A chunked message longer than [`SvcProcessor::max_message_size`] is refused with an error.
      pub fn process(&mut self, payload: &[u8]) -> PduResult<Vec<SvcMessage>> {
-         let context = self.channel_processor.message_context();
-         if let Some((context, payload)) = self
-@@ -323,11 +343,20 @@ pub trait SvcProcessor: AsAny + fmt::Debug + Send {
+         self.process_inner(payload, None)
+     }
+@@ -347,11 +367,20 @@ pub trait SvcProcessor: AsAny + fmt::Debug + Send {
      /// The limit excludes the channel PDU header and applies to both the advertised
      /// plaintext length and accumulated wire bytes, including compressed messages.
      /// It is captured when the static channel is constructed, and again when a static channel set's limit is applied.
@@ -344,7 +337,47 @@ index c676f8cc..13a843e1 100644
      /// Identifies the current recipient of a message, or returns `None` to discard incoming data.
      /// Any change permanently discards the in-flight message, even if the original value returns.
      /// Discarded fragments still undergo [3.1.5.2.2.1] Reassembly of Chunked Virtual Channel Data validation.
-@@ -457,7 +486,13 @@ impl ChunkProcessor {
+@@ -460,6 +489,23 @@ impl ChunkProcessor {
+         let mut cursor = ReadCursor::new(payload);
+         let header: ironrdp_pdu::rdp::vc::ChannelPduHeader = decode_cursor(&mut cursor)?;
+         let chunk = cursor.remaining();
++        let expected_length = usize::try_from(header.length)
++            .map_err(|_| ironrdp_core::invalid_field_err!("length", "channel data length is too large", in: cursor))?;
++        let first = header.flags.contains(ChannelControlFlags::FLAG_FIRST);
++        let last = header.flags.contains(ChannelControlFlags::FLAG_LAST);
++
++        if self
++            .max_message_size
++            .is_some_and(|limit| limit < expected_length || limit < chunk.len())
++        {
++            self.clear_sequence();
++            return Err(ironrdp_core::invalid_field_err!(
++                "length",
++                "static channel message exceeds configured maximum size",
++                in: cursor
++            ));
++        }
++
+         let compressed = header.flags.contains(ChannelControlFlags::PACKET_COMPRESSED);
+         let flush = header.flags.contains(ChannelControlFlags::PACKET_FLUSHED);
+         let decompress_applied = (compressed || flush) && decompress.is_some();
+@@ -473,14 +519,9 @@ impl ChunkProcessor {
+             Cow::Borrowed(chunk)
+         };
+         let chunk = chunk.as_ref();
+-        let expected_length = usize::try_from(header.length)
+-            .map_err(|_| ironrdp_core::invalid_field_err!("length", "channel data length is too large", in: cursor))?;
+-        let first = header.flags.contains(ChannelControlFlags::FLAG_FIRST);
+-        let last = header.flags.contains(ChannelControlFlags::FLAG_LAST);
+-
+         if self
+             .max_message_size
+-            .is_some_and(|limit| limit < expected_length || limit < chunk.len())
++            .is_some_and(|limit| limit < chunk.len())
+         {
+             self.clear_sequence();
+             return Err(ironrdp_core::invalid_field_err!(
+@@ -499,7 +540,13 @@ impl ChunkProcessor {
                  ));
              }
  
@@ -359,7 +392,7 @@ index c676f8cc..13a843e1 100644
          }
  
          if first {
-@@ -511,6 +546,25 @@ impl ChunkProcessor {
+@@ -553,6 +600,25 @@ impl ChunkProcessor {
              self.discard_partial_message();
          }
          if self.message_context.is_some() {
@@ -385,7 +418,7 @@ index c676f8cc..13a843e1 100644
              self.chunked_pdu.extend_from_slice(chunk);
          }
  
-@@ -704,9 +758,7 @@ impl StaticChannelSet {
+@@ -746,9 +812,7 @@ impl StaticChannelSet {
      }
  
      fn new_channel<T: SvcProcessor + 'static>(&self, val: T) -> StaticVirtualChannel {
@@ -490,7 +523,7 @@ index 383e3fec..2c967b46 100644
  fn unfragmented_below_and_at_cap_dispatch_exact_payloads() {
      for flags in [0, FIRST | LAST] {
 diff --git a/crates/ironrdp-testsuite-core/tests/svc.rs b/crates/ironrdp-testsuite-core/tests/svc.rs
-index fc3aca8a..1ab2cb01 100644
+index be3202d5..b7915b75 100644
 --- a/crates/ironrdp-testsuite-core/tests/svc.rs
 +++ b/crates/ironrdp-testsuite-core/tests/svc.rs
 @@ -1,16 +1,24 @@
@@ -578,8 +611,8 @@ index fc3aca8a..1ab2cb01 100644
  pub(crate) fn channel_chunk(data: &[u8], length: u32, flags: ChannelControlFlags) -> Vec<u8> {
      let mut chunk = encode_vec(&ChannelPduHeader { length, flags }).expect("channel header should encode");
      chunk.extend_from_slice(data);
-@@ -673,6 +731,135 @@ proptest! {
-     }
+@@ -768,6 +826,135 @@ fn static_channel_invokes_decompressor_for_flush_only_chunks() {
+     assert!(calls[2].contains(ChannelControlFlags::PACKET_COMPRESSED));
  }
  
 +#[test]

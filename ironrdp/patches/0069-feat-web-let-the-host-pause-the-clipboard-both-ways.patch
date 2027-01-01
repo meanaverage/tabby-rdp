@@ -32,7 +32,7 @@ only, say) isn't seen, and pausing then withdraws anyway.
  create mode 100644 web-client/iron-remote-desktop/src/services/clipboardPause.test.ts
 
 diff --git a/web-client/iron-remote-desktop/src/interfaces/UserInteraction.ts b/web-client/iron-remote-desktop/src/interfaces/UserInteraction.ts
-index afaed1b7..579c12aa 100644
+index ec027756..d1497e47 100644
 --- a/web-client/iron-remote-desktop/src/interfaces/UserInteraction.ts
 +++ b/web-client/iron-remote-desktop/src/interfaces/UserInteraction.ts
 @@ -46,6 +46,13 @@ export interface UserInteraction {
@@ -46,11 +46,11 @@ index afaed1b7..579c12aa 100644
 +     */
 +    setClipboardPaused(paused: boolean): Promise<void>;
 +
-     invokeExtension(ext: Extension): void;
+     invokeExtension(ext: Extension): unknown;
  
      /**
 diff --git a/web-client/iron-remote-desktop/src/services/PublicAPI.ts b/web-client/iron-remote-desktop/src/services/PublicAPI.ts
-index 02231b15..b841bf0f 100644
+index c76a579e..845c531b 100644
 --- a/web-client/iron-remote-desktop/src/services/PublicAPI.ts
 +++ b/web-client/iron-remote-desktop/src/services/PublicAPI.ts
 @@ -99,6 +99,10 @@ export class PublicAPI {
@@ -61,8 +61,8 @@ index 02231b15..b841bf0f 100644
 +        return await this.clipboardService.setPaused(paused);
 +    }
 +
-     private invokeExtension(ext: Extension) {
-         this.remoteDesktopService.invokeExtension(ext);
+     private invokeExtension(ext: Extension): unknown {
+         return this.remoteDesktopService.invokeExtension(ext);
      }
 @@ -140,6 +144,7 @@ export class PublicAPI {
              setEnableAutoClipboard: this.setEnableAutoClipboard.bind(this),

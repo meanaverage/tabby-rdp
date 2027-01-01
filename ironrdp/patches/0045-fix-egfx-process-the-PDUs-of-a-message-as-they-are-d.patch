@@ -19,15 +19,15 @@ copies of the message itself), and takes a little less time. A PDU
 that does not decode still fails the message, but the PDUs before it
 have been processed by then; the session ends either way.
 ---
- crates/ironrdp-egfx/src/client.rs             | 29 +++++++++----------
+ crates/ironrdp-egfx/src/client/mod.rs         | 29 +++++++++----------
  .../tests/egfx/client.rs                      | 12 ++++++++
  2 files changed, 25 insertions(+), 16 deletions(-)
 
-diff --git a/crates/ironrdp-egfx/src/client.rs b/crates/ironrdp-egfx/src/client.rs
-index 951a624f..650811cc 100644
---- a/crates/ironrdp-egfx/src/client.rs
-+++ b/crates/ironrdp-egfx/src/client.rs
-@@ -1123,30 +1123,27 @@ impl GraphicsPipelineClient {
+diff --git a/crates/ironrdp-egfx/src/client/mod.rs b/crates/ironrdp-egfx/src/client/mod.rs
+index 52f2e3fb..5dbf1cc4 100644
+--- a/crates/ironrdp-egfx/src/client/mod.rs
++++ b/crates/ironrdp-egfx/src/client/mod.rs
+@@ -1311,30 +1311,27 @@ impl GraphicsPipelineClient {
      // ========================================================================
  
      fn process_messages(&mut self, payload: &[u8]) -> PduResult<Vec<DvcMessage>> {

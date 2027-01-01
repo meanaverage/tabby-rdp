@@ -4,13 +4,13 @@ Date: Sat, 10 Oct 2026 16:38:42 -0700
 Subject: [PATCH] fix(web): bound queued drive requests and bytes
 
 ---
- crates/ironrdp-web/src/drive.rs | 381 +++++++++++++++++++++++++++++++++++++++-
+ crates/ironrdp-web/src/shared_drive.rs | 381 ++++++++++++++++++++++++-
  1 file changed, 374 insertions(+), 7 deletions(-)
 
-diff --git a/crates/ironrdp-web/src/drive.rs b/crates/ironrdp-web/src/drive.rs
+diff --git a/crates/ironrdp-web/src/shared_drive.rs b/crates/ironrdp-web/src/shared_drive.rs
 index c2ec081f..653d69d8 100644
---- a/crates/ironrdp-web/src/drive.rs
-+++ b/crates/ironrdp-web/src/drive.rs
+--- a/crates/ironrdp-web/src/shared_drive.rs
++++ b/crates/ironrdp-web/src/shared_drive.rs
 @@ -8,7 +8,8 @@
  //! page: [`WasmDriveBackend`], on the SVC processor side, only queues each request. A worker task
  //! ([`DriveWorker`]) takes them one at a time, in the order the server sent them, awaits the JavaScript operations

@@ -36,17 +36,202 @@ backend per connection).
 `driveRedirection(fs)` in iron-remote-desktop-rdp builds the extension
 and documents the `DriveFs` interface.
 ---
- crates/ironrdp-web/src/drive.rs                | 1171 ++++++++++++++++++++++++
- crates/ironrdp-web/src/lib.rs                  |    1 +
- crates/ironrdp-web/src/session.rs              |   80 +-
- web-client/iron-remote-desktop-rdp/src/main.ts |   53 ++
- 4 files changed, 1300 insertions(+), 5 deletions(-)
+ crates/ironrdp-web/src/lib.rs                 |    1 +
+ crates/ironrdp-web/src/session.rs             |   63 +-
+ crates/ironrdp-web/src/shared_drive.rs        | 1171 +++++++++++++++++
+ .../iron-remote-desktop-rdp/src/main.ts       |   53 +
+ 4 files changed, 1287 insertions(+), 1 deletion(-)
+ create mode 100644 crates/ironrdp-web/src/shared_drive.rs
 
-diff --git a/crates/ironrdp-web/src/drive.rs b/crates/ironrdp-web/src/drive.rs
+diff --git a/crates/ironrdp-web/src/lib.rs b/crates/ironrdp-web/src/lib.rs
+index 9c2642eb..7598da32 100644
+--- a/crates/ironrdp-web/src/lib.rs
++++ b/crates/ironrdp-web/src/lib.rs
+@@ -23,6 +23,7 @@ mod clipboard;
+ mod credentials;
+ mod cursor;
+ mod drive;
++mod shared_drive;
+ mod entra;
+ mod error;
+ mod h264;
+diff --git a/crates/ironrdp-web/src/session.rs b/crates/ironrdp-web/src/session.rs
+index ff7796cc..06854de2 100644
+--- a/crates/ironrdp-web/src/session.rs
++++ b/crates/ironrdp-web/src/session.rs
+@@ -9,6 +9,7 @@ use crate::clipboard;
+ use crate::clipboard::{ClipboardData, FileMetadata, WasmClipboard, WasmClipboardBackend, WasmClipboardBackendMessage};
+ use crate::credentials::{Logon, describe_js_value};
+ use crate::drive::{DriveReply, DriveSpec, WasmDriveBackend, WasmDriveProxy};
++use crate::shared_drive::{JsDriveFs, SharedDrive};
+ use crate::error::IronError;
+ use crate::image::extract_partial_image;
+ use crate::input::InputTransaction;
+@@ -114,6 +115,9 @@ struct SessionBuilderInner {
+     drives: Option<Result<Vec<DriveSpec>, String>>,
+     drive_request_callback: Option<js_sys::Function>,
+ 
++    // Drive redirection: a JavaScript file system with `drives: [{ id, name }]` (see drive.rs).
++    drive_redirection: Option<js_sys::Object>,
++
+     use_display_control: bool,
+     audio_playback_callback: Option<js_sys::Function>,
+     audio_input_callback: Option<js_sys::Function>,
+@@ -175,6 +179,7 @@ impl Default for SessionBuilderInner {
+             printers: None,
+             drives: None,
+             drive_request_callback: None,
++            drive_redirection: None,
+ 
+             use_display_control: false,
+             audio_playback_callback: None,
+@@ -367,6 +372,10 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
+                 // A function receiving the audio (see audio::to_js); anything else turns playback off.
+                 self.0.borrow_mut().audio_playback_callback = audio_playback.dyn_into::<js_sys::Function>().ok();
+             };
++            |drive_redirection: JsValue| {
++                // An object with the file operations and `drives` (see drive.rs); anything else turns it off.
++                self.0.borrow_mut().drive_redirection = drive_redirection.dyn_into::<js_sys::Object>().ok();
++            };
+             |audio_input: JsValue| {
+                 // A function told when to capture (see audio_input::to_js); anything else turns the microphone off.
+                 self.0.borrow_mut().audio_input_callback = audio_input.dyn_into::<js_sys::Function>().ok();
+@@ -583,6 +592,7 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
+             printer_specs,
+             drive_specs,
+             drive_request_callback,
++            drive_redirection,
+             outbound_message_size_limit,
+             legacy_graphics,
+             security,
+@@ -629,6 +639,7 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
+             printer_specs = inner.printers.clone();
+             drive_specs = inner.drives.clone();
+             drive_request_callback = inner.drive_request_callback.clone();
++            drive_redirection = inner.drive_redirection.clone();
+             outbound_message_size_limit = inner.outbound_message_size_limit;
+             legacy_graphics = inner.legacy_graphics;
+             security = SecurityConfig {
+@@ -773,6 +784,34 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
+         .map_err(IronError::from)?;
+         let drive_backend = (!drive_specs.is_empty())
+             .then(|| WasmDriveBackend::new(drive_specs, WasmDriveProxy::new(input_events_tx.clone())));
++        // Drive redirection: the JavaScript file system, with the drives it shares (`drives: [{ id, name }]`).
++        let shared_drive = drive_redirection.map(|object| {
++            let drives = js_sys::Reflect::get(&object, &JsValue::from_str("drives"))
++                .ok()
++                .and_then(|list| list.dyn_into::<js_sys::Array>().ok())
++                .map(|list| {
++                    list.iter()
++                        .filter_map(|item| {
++                            let id = js_sys::Reflect::get(&item, &JsValue::from_str("id")).ok()?.as_f64()?;
++                            let name = js_sys::Reflect::get(&item, &JsValue::from_str("name"))
++                                .ok()?
++                                .as_string()?;
++                            (id >= 1.0 && id <= f64::from(u32::MAX)).then(|| {
++                                #[expect(
++                                    clippy::as_conversions,
++                                    clippy::cast_possible_truncation,
++                                    clippy::cast_sign_loss
++                                )]
++                                let device_id = id as u32;
++                                SharedDrive { device_id, name }
++                            })
++                        })
++                        .collect::<Vec<_>>()
++                })
++                .unwrap_or_default();
++            crate::shared_drive::WasmDriveBackend::new(JsDriveFs::new(object), drives, input_events_tx.clone())
++        });
++
+ 
+         let ws = if let Some(protocols) = websocket_protocols {
+             web_sys::WebSocket::new_with_str_sequence(&proxy_address, &protocols)
+@@ -844,6 +883,7 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
+             printer_backend,
+             printers,
+             drive_backend,
++            shared_drive,
+             computer_name: client_name.clone(),
+             use_display_control,
+             use_h264: h264_decoder.is_some(),
+@@ -998,6 +1038,8 @@ pub(crate) enum RdpInputEvent {
+     /// Printer backend → event loop: a print job finished and its bytes are
+     /// ready for delivery to JS. See [`crate::printer::PrinterBackendMessage`].
+     Printer(crate::printer::PrinterBackendMessage),
++    /// Drive worker → event loop: encoded responses to the server's drive I/O requests (see [`crate::drive`]).
++    Drive(Vec<Vec<u8>>),
+     /// RDPSND backend → event loop: audio for the JS callback. See [`crate::audio::AudioMessage`].
+     Audio(crate::audio::AudioMessage),
+     /// Microphone backend → event loop: start or stop capturing, for the JS callback.
+@@ -1434,6 +1476,14 @@ impl iron_remote_desktop::Session for Session {
+                             }
+                             Vec::new()
+                         }
++                        RdpInputEvent::Drive(messages) => {
++                            let frame = active_stage.process_svc_processor_messages(
++                                ironrdp_svc::SvcProcessorMessages::<Rdpdr>::new(
++                                    messages.into_iter().map(ironrdp_svc::SvcMessage::from).collect(),
++                                ),
++                            )?;
++                            vec![ActiveStageOutput::ResponseFrame(frame)]
++                        }
+                         RdpInputEvent::Audio(message) => {
+                             if let Some(callback) = &self.audio_playback_callback {
+                                 if let Err(error) = callback.call1(&JsValue::NULL, &crate::audio::to_js(message)) {
+@@ -2407,6 +2457,7 @@ struct ConnectParams {
+     printer_backend: Option<WasmPrinterBackend>,
+     printers: Vec<RdpdrPrinter>,
+     drive_backend: Option<WasmDriveBackend>,
++    shared_drive: Option<crate::shared_drive::WasmDriveBackend>,
+     /// Matches the `client_name` in the connector config; used as the
+     /// `computer_name` when constructing the `Rdpdr` processor.
+     computer_name: String,
+@@ -2452,7 +2503,6 @@ fn macos_major_version_from_user_agent(user_agent: &str) -> Option<u32> {
+         .and_then(|major| major.parse().ok())
+ }
+ 
+-
+ fn attach_audio_and_printer_channels(
+     connector: &mut ClientConnector,
+     audio_backend: Option<crate::audio::WasmAudioBackend>,
+@@ -2527,6 +2577,7 @@ async fn connect(
+         printer_backend,
+         printers,
+         drive_backend,
++        shared_drive,
+         computer_name,
+         use_display_control,
+         audio_backend,
+@@ -2552,6 +2603,15 @@ async fn connect(
+         connector.attach_static_channel(CliprdrClient::new(Box::new(clipboard_backend)));
+     }
+ 
++    if let Some(backend) = shared_drive {
++        if let Some(audio) = audio_backend {
++            connector.attach_static_channel(Rdpsnd::new(Box::new(audio)));
++        } else {
++            connector.attach_static_channel(Rdpsnd::new(Box::new(NoopRdpsndBackend)));
++        }
++        let drives = backend.drive_list();
++        connector.attach_static_channel(Rdpdr::new(Box::new(backend), computer_name).with_drives(Some(drives)));
++    } else {
+     attach_audio_and_printer_channels(
+         &mut connector,
+         audio_backend,
+@@ -2560,6 +2620,7 @@ async fn connect(
+         drive_backend,
+         computer_name,
+     );
++    }
+ 
+     let mut dynamic_channels = DrdynvcClient::new();
+     if use_graphics_pipeline {
+diff --git a/crates/ironrdp-web/src/shared_drive.rs b/crates/ironrdp-web/src/shared_drive.rs
 new file mode 100644
 index 00000000..c2ec081f
 --- /dev/null
-+++ b/crates/ironrdp-web/src/drive.rs
++++ b/crates/ironrdp-web/src/shared_drive.rs
 @@ -0,0 +1,1171 @@
 +//! Browser-side drive redirection backend for RDPDR.
 +//!
@@ -1219,230 +1404,11 @@ index 00000000..c2ec081f
 +        assert_eq!(filetime(946_684_800_000.0), 125_911_584_000_000_000);
 +    }
 +}
-diff --git a/crates/ironrdp-web/src/lib.rs b/crates/ironrdp-web/src/lib.rs
-index 3ac2a5b9..ada5ca98 100644
---- a/crates/ironrdp-web/src/lib.rs
-+++ b/crates/ironrdp-web/src/lib.rs
-@@ -21,6 +21,7 @@ mod camera;
- mod canvas;
- mod clipboard;
- mod cursor;
-+mod drive;
- mod error;
- mod h264;
- mod image;
-diff --git a/crates/ironrdp-web/src/session.rs b/crates/ironrdp-web/src/session.rs
-index 97bcc5b3..9bf992fd 100644
---- a/crates/ironrdp-web/src/session.rs
-+++ b/crates/ironrdp-web/src/session.rs
-@@ -8,6 +8,7 @@ use std::rc::Rc;
- use crate::canvas::Canvas;
- use crate::clipboard;
- use crate::clipboard::{ClipboardData, FileMetadata, WasmClipboard, WasmClipboardBackend, WasmClipboardBackendMessage};
-+use crate::drive::{JsDriveFs, SharedDrive, WasmDriveBackend};
- use crate::error::IronError;
- use crate::image::extract_partial_image;
- use crate::input::InputTransaction;
-@@ -98,6 +99,9 @@ struct SessionBuilderInner {
-     printer_device_id: Option<u32>,
-     printer_driver_name: Option<String>,
- 
-+    // Drive redirection: a JavaScript file system with `drives: [{ id, name }]` (see drive.rs).
-+    drive_redirection: Option<js_sys::Object>,
-+
-     use_display_control: bool,
-     audio_playback_callback: Option<js_sys::Function>,
-     audio_input_callback: Option<js_sys::Function>,
-@@ -157,6 +161,7 @@ impl Default for SessionBuilderInner {
-             printer_name: None,
-             printer_device_id: None,
-             printer_driver_name: None,
-+            drive_redirection: None,
- 
-             use_display_control: false,
-             audio_playback_callback: None,
-@@ -327,6 +332,10 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
-                 // A function receiving the audio (see audio::to_js); anything else turns playback off.
-                 self.0.borrow_mut().audio_playback_callback = audio_playback.dyn_into::<js_sys::Function>().ok();
-             };
-+            |drive_redirection: JsValue| {
-+                // An object with the file operations and `drives` (see drive.rs); anything else turns it off.
-+                self.0.borrow_mut().drive_redirection = drive_redirection.dyn_into::<js_sys::Object>().ok();
-+            };
-             |audio_input: JsValue| {
-                 // A function told when to capture (see audio_input::to_js); anything else turns the microphone off.
-                 self.0.borrow_mut().audio_input_callback = audio_input.dyn_into::<js_sys::Function>().ok();
-@@ -524,6 +533,7 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
-             printer_name,
-             printer_device_id,
-             printer_driver_name,
-+            drive_redirection,
-             outbound_message_size_limit,
-             legacy_graphics,
-             security,
-@@ -569,6 +579,7 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
-             printer_name = inner.printer_name.clone();
-             printer_device_id = inner.printer_device_id;
-             printer_driver_name = inner.printer_driver_name.clone();
-+            drive_redirection = inner.drive_redirection.clone();
-             outbound_message_size_limit = inner.outbound_message_size_limit;
-             legacy_graphics = inner.legacy_graphics;
-             security = SecurityConfig {
-@@ -675,6 +686,34 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
-             None => (None, None),
-         };
- 
-+        // Drive redirection: the JavaScript file system, with the drives it shares (`drives: [{ id, name }]`).
-+        let drive_backend = drive_redirection.map(|object| {
-+            let drives = js_sys::Reflect::get(&object, &JsValue::from_str("drives"))
-+                .ok()
-+                .and_then(|list| list.dyn_into::<js_sys::Array>().ok())
-+                .map(|list| {
-+                    list.iter()
-+                        .filter_map(|item| {
-+                            let id = js_sys::Reflect::get(&item, &JsValue::from_str("id")).ok()?.as_f64()?;
-+                            let name = js_sys::Reflect::get(&item, &JsValue::from_str("name"))
-+                                .ok()?
-+                                .as_string()?;
-+                            (id >= 1.0 && id <= f64::from(u32::MAX)).then(|| {
-+                                #[expect(
-+                                    clippy::as_conversions,
-+                                    clippy::cast_possible_truncation,
-+                                    clippy::cast_sign_loss
-+                                )]
-+                                let device_id = id as u32;
-+                                SharedDrive { device_id, name }
-+                            })
-+                        })
-+                        .collect::<Vec<_>>()
-+                })
-+                .unwrap_or_default();
-+            WasmDriveBackend::new(JsDriveFs::new(object), drives, input_events_tx.clone())
-+        });
-+
-         // Default to 2 to avoid a potential collision if drive redirection is
-         // enabled in the same session.
-         let printer_device_id = printer_device_id.unwrap_or(2);
-@@ -741,6 +780,7 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
-             kdc_proxy_url,
-             clipboard_backend: clipboard.as_ref().map(|clip| clip.backend()),
-             printer_backend,
-+            drive_backend,
-             printer_device_id,
-             printer_name,
-             printer_driver_name,
-@@ -896,6 +936,8 @@ pub(crate) enum RdpInputEvent {
-     /// Printer backend → event loop: a print job finished and its bytes are
-     /// ready for delivery to JS. See [`crate::printer::PrinterBackendMessage`].
-     Printer(crate::printer::PrinterBackendMessage),
-+    /// Drive worker → event loop: encoded responses to the server's drive I/O requests (see [`crate::drive`]).
-+    Drive(Vec<Vec<u8>>),
-     /// RDPSND backend → event loop: audio for the JS callback. See [`crate::audio::AudioMessage`].
-     Audio(crate::audio::AudioMessage),
-     /// Microphone backend → event loop: start or stop capturing, for the JS callback.
-@@ -1287,6 +1329,14 @@ impl iron_remote_desktop::Session for Session {
-                             }
-                             Vec::new()
-                         }
-+                        RdpInputEvent::Drive(messages) => {
-+                            let frame = active_stage.process_svc_processor_messages(
-+                                ironrdp_svc::SvcProcessorMessages::<Rdpdr>::new(
-+                                    messages.into_iter().map(ironrdp_svc::SvcMessage::from).collect(),
-+                                ),
-+                            )?;
-+                            vec![ActiveStageOutput::ResponseFrame(frame)]
-+                        }
-                         RdpInputEvent::Audio(message) => {
-                             if let Some(callback) = &self.audio_playback_callback {
-                                 if let Err(error) = callback.call1(&JsValue::NULL, &crate::audio::to_js(message)) {
-@@ -2063,6 +2113,7 @@ struct ConnectParams {
-     kdc_proxy_url: Option<String>,
-     clipboard_backend: Option<WasmClipboardBackend>,
-     printer_backend: Option<WasmPrinterBackend>,
-+    drive_backend: Option<WasmDriveBackend>,
-     printer_device_id: u32,
-     printer_name: String,
-     printer_driver_name: String,
-@@ -2109,11 +2160,11 @@ fn macos_major_version_from_user_agent(user_agent: &str) -> Option<u32> {
-         .and_then(|major| major.parse().ok())
- }
- 
--
- fn attach_audio_and_printer_channels(
-     connector: &mut ClientConnector,
-     audio_backend: Option<crate::audio::WasmAudioBackend>,
-     printer_backend: Option<WasmPrinterBackend>,
-+    drive_backend: Option<WasmDriveBackend>,
-     printer_device_id: u32,
-     printer_name: String,
-     printer_driver_name: String,
-@@ -2125,10 +2176,9 @@ fn attach_audio_and_printer_channels(
-     let audio = audio_backend.is_some();
-     if let Some(audio_backend) = audio_backend {
-         connector.attach_static_channel(Rdpsnd::new(Box::new(audio_backend)));
--        // Windows servers require RDPDR to be advertised before sending RDPSND traffic
--        // (MS-RDPEA Appendix A<1>); without a printer, advertise it without any devices.
--        // https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpea/deaaab30-d4d6-473e-ac56-3f76c4f6fb24#Appendix_A_1
--        if printer_backend.is_none() {
-+        // Windows servers only start audio playback once RDPDR is up too (FreeRDP enables device redirection
-+        // along with audio for the same reason); without a printer or drives, a device-less RDPDR does it.
-+        if printer_backend.is_none() && drive_backend.is_none() {
-             connector.attach_static_channel(Rdpdr::new(
-                 Box::new(ironrdp::rdpdr::NoopRdpdrBackend),
-                 computer_name.clone(),
-@@ -2136,6 +2186,23 @@ fn attach_audio_and_printer_channels(
-         }
-     }
- 
-+    // Shared drives (see drive.rs). One RDPDR backend per connection: with drives, a printer isn't served.
-+    let printer_backend = if let Some(drive_backend) = drive_backend {
-+        if printer_backend.is_some() {
-+            warn!("Drive redirection and the virtual printer can't be combined yet; the printer is left out");
-+        }
-+        if !audio {
-+            connector.attach_static_channel(Rdpsnd::new(Box::new(NoopRdpsndBackend)));
-+        }
-+        let drives = drive_backend.drive_list();
-+        connector.attach_static_channel(
-+            Rdpdr::new(Box::new(drive_backend), computer_name.clone()).with_drives(Some(drives)),
-+        );
-+        None
-+    } else {
-+        printer_backend
-+    };
-+
-     if let Some(printer_backend) = printer_backend {
-         // Windows servers only speak on RDPDR when RDPSND is advertised too
-         // (MS-RDPEFS Appendix A<1>). Without audio playback, the no-op RDPSND
-@@ -2164,6 +2231,7 @@ async fn connect(
-         kdc_proxy_url,
-         clipboard_backend,
-         printer_backend,
-+        drive_backend,
-         printer_device_id,
-         printer_name,
-         printer_driver_name,
-@@ -2191,6 +2259,7 @@ async fn connect(
-         &mut connector,
-         audio_backend,
-         printer_backend,
-+        drive_backend,
-         printer_device_id,
-         printer_name,
-         printer_driver_name,
-@@ -2625,6 +2694,7 @@ mod tests {
-             &mut connector,
-             audio.then(|| crate::audio::WasmAudioBackend::new(tx.clone())),
-             printer.then(|| WasmPrinterBackend::new(crate::printer::WasmPrinterMessageProxy::new(tx.clone()))),
-+            None,
-             7,
-             "Test printer".to_owned(),
-             DEFAULT_PRINTER_DRIVER_NAME.to_owned(),
 diff --git a/web-client/iron-remote-desktop-rdp/src/main.ts b/web-client/iron-remote-desktop-rdp/src/main.ts
-index 6a12b02c..a01cc540 100644
+index ce7cae91..33e1bb8a 100644
 --- a/web-client/iron-remote-desktop-rdp/src/main.ts
 +++ b/web-client/iron-remote-desktop-rdp/src/main.ts
-@@ -76,6 +76,59 @@ export function audioPlayback(callback: (message: unknown) => void): Extension {
+@@ -118,6 +118,59 @@ export function audioPlayback(callback: (message: unknown) => void): Extension {
      return new Extension('audio_playback', callback);
  }
  

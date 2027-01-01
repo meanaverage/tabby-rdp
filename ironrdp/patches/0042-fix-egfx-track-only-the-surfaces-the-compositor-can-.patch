@@ -24,18 +24,18 @@ before.
 
 The fuzzing oracle that mirrors the client's surface state follows.
 ---
- crates/ironrdp-egfx/src/client.rs             | 29 ++++++++--
+ crates/ironrdp-egfx/src/client/mod.rs         | 29 ++++++++--
  crates/ironrdp-egfx/src/compositor.rs         | 54 +++++++++++++++++--
  crates/ironrdp-fuzzing/src/oracles/mod.rs     |  7 +++
  .../tests/egfx/client.rs                      | 44 +++++++++++++++
  .../tests/egfx/external_h264.rs               | 35 ++++++++++++
  5 files changed, 162 insertions(+), 7 deletions(-)
 
-diff --git a/crates/ironrdp-egfx/src/client.rs b/crates/ironrdp-egfx/src/client.rs
-index 9e1690e4..47b82ed0 100644
---- a/crates/ironrdp-egfx/src/client.rs
-+++ b/crates/ironrdp-egfx/src/client.rs
-@@ -560,7 +560,8 @@ pub struct GraphicsPipelineClient {
+diff --git a/crates/ironrdp-egfx/src/client/mod.rs b/crates/ironrdp-egfx/src/client/mod.rs
+index 0967d3ab..ce1e7381 100644
+--- a/crates/ironrdp-egfx/src/client/mod.rs
++++ b/crates/ironrdp-egfx/src/client/mod.rs
+@@ -576,7 +576,8 @@ pub struct GraphicsPipelineClient {
      /// `EndFrame`s in `queue`: frames received but not yet processed.
      queued_frame_ends: u32,
      /// Surface sizes as of the commands received so far, which can be ahead of `surfaces` while commands wait in
@@ -45,7 +45,7 @@ index 9e1690e4..47b82ed0 100644
      received_surfaces: BTreeMap<u16, (u16, u16)>,
  }
  
-@@ -840,8 +841,13 @@ impl GraphicsPipelineClient {
+@@ -1026,8 +1027,13 @@ impl GraphicsPipelineClient {
      fn enqueue(&mut self, pdu: GfxPdu) -> PduResult<()> {
          match &pdu {
              GfxPdu::CreateSurface(create) if create.width != 0 && create.height != 0 => {
@@ -61,7 +61,7 @@ index 9e1690e4..47b82ed0 100644
              }
              GfxPdu::DeleteSurface(delete) => {
                  self.received_surfaces.remove(&delete.surface_id);
-@@ -1332,6 +1338,23 @@ impl GraphicsPipelineClient {
+@@ -1528,6 +1534,23 @@ impl GraphicsPipelineClient {
              return;
          }
  
@@ -86,10 +86,10 @@ index 9e1690e4..47b82ed0 100644
              id: surface_id,
              width,
 diff --git a/crates/ironrdp-egfx/src/compositor.rs b/crates/ironrdp-egfx/src/compositor.rs
-index 598bb8a5..04569169 100644
+index 2ff0cb0d..ea0d7a90 100644
 --- a/crates/ironrdp-egfx/src/compositor.rs
 +++ b/crates/ironrdp-egfx/src/compositor.rs
-@@ -351,11 +351,23 @@ impl Compositor {
+@@ -365,11 +365,23 @@ impl Compositor {
          self.surfaces.contains_key(&id) && self.charge(len)
      }
  
@@ -116,7 +116,7 @@ index 598bb8a5..04569169 100644
      pub(crate) fn create_surface(&mut self, id: u16, width: u16, height: u16) {
          // Release first: `BTreeMap::insert` drops any surface already under this id,
          // so re-creating one must not charge twice for the same slot.
-@@ -364,7 +376,7 @@ impl Compositor {
+@@ -378,7 +390,7 @@ impl Compositor {
              self.release(previous.data.len());
          }
  
@@ -125,7 +125,7 @@ index 598bb8a5..04569169 100644
              return;
          }
          let len = usize::from(width) * usize::from(height) * BYTES_PER_PIXEL;
-@@ -1618,6 +1630,40 @@ mod tests {
+@@ -1632,6 +1644,40 @@ mod tests {
          assert_eq!(c.surfaces.len(), 1);
      }
  
@@ -167,10 +167,10 @@ index 598bb8a5..04569169 100644
      /// survives the reset and so does its charge.
      #[test]
 diff --git a/crates/ironrdp-fuzzing/src/oracles/mod.rs b/crates/ironrdp-fuzzing/src/oracles/mod.rs
-index 2e2a089b..dfa72c3d 100644
+index ded737b3..986da634 100644
 --- a/crates/ironrdp-fuzzing/src/oracles/mod.rs
 +++ b/crates/ironrdp-fuzzing/src/oracles/mod.rs
-@@ -1809,6 +1809,13 @@ pub fn egfx_surface_state(data: &[u8]) {
+@@ -1840,6 +1840,13 @@ pub fn egfx_surface_state(data: &[u8]) {
                      if p.width == 0 || p.height == 0 {
                          return;
                      }

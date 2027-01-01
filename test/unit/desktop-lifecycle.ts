@@ -397,6 +397,28 @@ test('a video decoder the browser takes back twice turns H.264 off for the deskt
     assert.ok(!configs[2].includes('withExtension:h264Decoder') && configs[2].includes('withExtension:graphicsPipeline false'), configs[2].join('\n'))
 })
 
+test('IronRDP receives the account through its callback or the legacy configuration, never both', async () => {
+    for (const callback of [true, false]) {
+        const svc = service()
+        let config: string[] = []
+        let request: (() => unknown) | undefined
+        const { rdp, ready } = ironrdp(async (built: string[]) => {
+            config = built
+            return { run: async () => ({ reason: () => 'ended' }) }
+        })
+        if (callback) {
+            Object.assign(rdp, { credentialsCallback: (get: () => unknown) => { request = get; return 'credentials' } })
+        }
+        const pane = {}
+        const s = session(svc, pane, ready)
+        await svc.run(pane, target, s.spec, s, rdp, { ...endpoint, credentials: { username: 'DOMAIN\\user', password: 'secret' } })
+        assert.equal(config.includes('withExtension:credentials'), callback)
+        assert.deepEqual(config.filter(line => /^with(Username|Password|ServerDomain):/.test(line)),
+            callback ? [] : ['withUsername:user', 'withPassword:secret', 'withServerDomain:DOMAIN'])
+        if (callback) { assert.deepEqual(request?.(), { username: 'user', password: 'secret', domain: 'DOMAIN' }) }
+    }
+})
+
 test('a Windows Retina connection asks for its scale at connect; Standard, GNOME, xrdp and basic Hyper-V consoles do not', async () => {
     const svc = service()
     const runWith = async (kind: string, scale: number, hyperv?: string) => {

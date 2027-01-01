@@ -33,16 +33,16 @@ command and a Planar command (whose buffers an earlier commit of this
 series made fallible) that do not fit in memory fail with an error
 rather than aborting the tests.
 ---
- crates/ironrdp-egfx/src/client.rs             |  37 ++--
+ crates/ironrdp-egfx/src/client/mod.rs         |  37 ++--
  crates/ironrdp-graphics/src/clearcodec/mod.rs |  15 +-
  .../ironrdp-testsuite-core/tests/peak_heap.rs | 180 +++++++++++++++++-
  3 files changed, 205 insertions(+), 27 deletions(-)
 
-diff --git a/crates/ironrdp-egfx/src/client.rs b/crates/ironrdp-egfx/src/client.rs
-index 36c0acc1..9e1690e4 100644
---- a/crates/ironrdp-egfx/src/client.rs
-+++ b/crates/ironrdp-egfx/src/client.rs
-@@ -1914,20 +1914,20 @@ impl GraphicsPipelineClient {
+diff --git a/crates/ironrdp-egfx/src/client/mod.rs b/crates/ironrdp-egfx/src/client/mod.rs
+index 30b76c26..0967d3ab 100644
+--- a/crates/ironrdp-egfx/src/client/mod.rs
++++ b/crates/ironrdp-egfx/src/client/mod.rs
+@@ -2185,20 +2185,20 @@ impl GraphicsPipelineClient {
          let dest_width = dest_rect.right - dest_rect.left;
          let dest_height = dest_rect.bottom - dest_rect.top;
  
@@ -66,7 +66,7 @@ index 36c0acc1..9e1690e4 100644
              width: dest_width,
              height: dest_height,
          };
-@@ -2543,10 +2543,6 @@ fn bound_regions(
+@@ -2814,10 +2814,6 @@ fn bound_regions(
      regions
  }
  
@@ -77,7 +77,7 @@ index 36c0acc1..9e1690e4 100644
  /// Widen tightly-packed RGB24 to RGBA, marking every pixel opaque.
  ///
  /// The RDP 6.0 Planar decoder emits three bytes per pixel; `BitmapUpdate` carries
-@@ -2563,13 +2559,20 @@ fn convert_rgb24_to_rgba(src: &[u8]) -> Result<Vec<u8>, std::collections::TryRes
+@@ -2834,13 +2830,20 @@ fn convert_rgb24_to_rgba(src: &[u8]) -> Result<Vec<u8>, std::collections::TryRes
      Ok(dst)
  }
  
@@ -104,7 +104,7 @@ index 36c0acc1..9e1690e4 100644
  }
  
  /// Convert uncompressed 32bpp little-endian pixels to RGBA8888
-@@ -3136,16 +3139,16 @@ mod tests {
+@@ -3425,16 +3428,16 @@ mod tests {
      }
  
      #[test]

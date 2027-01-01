@@ -31,12 +31,12 @@ reserves room for the tile blocks a REGION block's header claims before
 reading them.
 ---
  crates/ironrdp-graphics/src/progressive.rs    | 184 +++++++-
- .../ironrdp-pdu/src/codecs/rfx/progressive.rs | 421 +++++++++++++++---
+ .../ironrdp-pdu/src/codecs/rfx/progressive.rs | 419 ++++++++++++++++--
  .../ironrdp-testsuite-core/tests/peak_heap.rs |  88 ++++
- 3 files changed, 621 insertions(+), 72 deletions(-)
+ 3 files changed, 622 insertions(+), 69 deletions(-)
 
 diff --git a/crates/ironrdp-graphics/src/progressive.rs b/crates/ironrdp-graphics/src/progressive.rs
-index f08c4b53..f4918d2e 100644
+index f8b6b2e2..81d1dd5c 100644
 --- a/crates/ironrdp-graphics/src/progressive.rs
 +++ b/crates/ironrdp-graphics/src/progressive.rs
 @@ -1294,6 +1294,77 @@ fn count_bitmap_tiles(count: &mut usize, tiles: usize, limit: usize) -> Result<(
@@ -191,7 +191,7 @@ index f08c4b53..f4918d2e 100644
                      use_reduce_extrapolate,
                  )?;
                  count_bitmap_tiles(&mut bitmap_tiles, tiles.len(), max_tiles_per_bitmap)?;
-@@ -1701,7 +1779,7 @@ fn decode_tile_block(
+@@ -1705,7 +1783,7 @@ fn decode_tile_block(
      references: &mut BTreeMap<SubBandDiffingTileKey, Box<DecDwtQ>>,
      memory: &mut MemoryBudget,
      tile_block: &ironrdp_pdu::codecs::rfx::progressive::ProgressiveTile<'_>,
@@ -200,7 +200,7 @@ index f08c4b53..f4918d2e 100644
      use_reduce_extrapolate: bool,
  ) -> Result<Vec<DecodedTile>, ProgressiveDecodeError> {
      use ironrdp_pdu::codecs::rfx::progressive::ProgressiveTile;
-@@ -4472,4 +4550,66 @@ mod tests {
+@@ -4499,4 +4577,66 @@ mod tests {
              }
          }
      }
@@ -268,10 +268,10 @@ index f08c4b53..f4918d2e 100644
 +    }
  }
 diff --git a/crates/ironrdp-pdu/src/codecs/rfx/progressive.rs b/crates/ironrdp-pdu/src/codecs/rfx/progressive.rs
-index 50b12fda..9cfda106 100644
+index 5fb4e1cf..74047586 100644
 --- a/crates/ironrdp-pdu/src/codecs/rfx/progressive.rs
 +++ b/crates/ironrdp-pdu/src/codecs/rfx/progressive.rs
-@@ -892,7 +892,57 @@ impl Encode for ProgressiveRegion<'_> {
+@@ -970,10 +970,60 @@ impl Encode for ProgressiveRegion<'_> {
  
  impl<'de> Decode<'de> for ProgressiveRegion<'de> {
      fn decode(src: &mut ReadCursor<'de>) -> DecodeResult<Self> {
@@ -329,9 +329,17 @@ index 50b12fda..9cfda106 100644
 +        ensure_size!(ctx: Self::NAME, in: src, size: ProgressiveRegion::HEADER_SIZE);
  
          let tile_size = src.read_u8();
-         if tile_size != 0x40 {
-@@ -911,7 +961,7 @@ impl<'de> Decode<'de> for ProgressiveRegion<'de> {
-         if num_quant > 7 {
+-        if tile_size != Self::TILE_SIZE {
++        if tile_size != ProgressiveRegion::TILE_SIZE {
+             return Err(invalid_field_err!("tileSize", "only 64x64 tiles supported", in: src));
+         }
+ 
+@@ -986,10 +1036,10 @@ impl<'de> Decode<'de> for ProgressiveRegion<'de> {
+             return Err(invalid_field_err!( "numRects",
+                 "region must contain at least one rectangle", in: src));
+         }
+-        if Self::MAX_QUANT_COUNT < num_quant {
++        if ProgressiveRegion::MAX_QUANT_COUNT < num_quant {
              return Err(invalid_field_err!("numQuant", "quant count exceeds maximum of 7", in: src));
          }
 -        let num_tiles = usize::from(src.read_u16());
@@ -339,7 +347,7 @@ index 50b12fda..9cfda106 100644
          let _tile_data_size = src.read_u32();
  
          // Rectangles (4 x u16 = 8 bytes each)
-@@ -933,52 +983,78 @@ impl<'de> Decode<'de> for ProgressiveRegion<'de> {
+@@ -1011,47 +1061,74 @@ impl<'de> Decode<'de> for ProgressiveRegion<'de> {
              .take(num_prog_quant)
              .collect::<Result<Vec<_>, _>>()?;
  
@@ -368,12 +376,7 @@ index 50b12fda..9cfda106 100644
 -
 -        let quant_count = quant_vals.len();
 -        for tile in &tiles {
--            let indices = match tile {
--                ProgressiveTile::Simple(t) => [t.quant_idx_y, t.quant_idx_cb, t.quant_idx_cr],
--                ProgressiveTile::First(t) => [t.quant_idx_y, t.quant_idx_cb, t.quant_idx_cr],
--                ProgressiveTile::Upgrade(t) => [t.quant_idx_y, t.quant_idx_cb, t.quant_idx_cr],
--            };
--            if indices.iter().any(|&i| usize::from(i) >= quant_count) {
+-            if tile.quant_indices().iter().any(|&i| usize::from(i) >= quant_count) {
 -                return Err(invalid_field_err!("quantIdx", "tile quant index out of range", in: src));
 -            }
 -        }
@@ -411,11 +414,7 @@ index 50b12fda..9cfda106 100644
 +        }
 +    };
 +
-+    let indices = match &tile {
-+        ProgressiveTile::Simple(t) => [t.quant_idx_y, t.quant_idx_cb, t.quant_idx_cr],
-+        ProgressiveTile::First(t) => [t.quant_idx_y, t.quant_idx_cb, t.quant_idx_cr],
-+        ProgressiveTile::Upgrade(t) => [t.quant_idx_y, t.quant_idx_cb, t.quant_idx_cr],
-+    };
++    let indices = tile.quant_indices();
 +    if indices.iter().any(|&i| usize::from(i) >= quant_count) {
 +        return Err(invalid_field_err!("quantIdx", "tile quant index out of range", in: src));
 +    }
@@ -454,7 +453,7 @@ index 50b12fda..9cfda106 100644
  // ---------------------------------------------------------------------------
  // Top-level block enum + stream parser
  // ---------------------------------------------------------------------------
-@@ -999,12 +1075,81 @@ pub enum ProgressiveBlock<'a> {
+@@ -1072,12 +1149,81 @@ pub enum ProgressiveBlock<'a> {
  /// Returns the sequence of progressive blocks. The stream always starts with
  /// SYNC + CONTEXT, followed by FRAME_BEGIN, one or more REGION blocks (containing
  /// tiles), and FRAME_END.
@@ -479,9 +478,7 @@ index 50b12fda..9cfda106 100644
 +        })
 +        .collect()
 +}
- 
--    while src.len() >= ProgressiveBlockHeader::SIZE {
--        let header = ProgressiveBlockHeader::decode(&mut src)?;
++
 +/// A block of a progressive bitmap stream, as [`decode_progressive_stream_blocks`] yields it.
 +#[derive(Debug, Clone)]
 +pub enum ProgressiveStreamBlock<'a> {
@@ -495,7 +492,9 @@ index 50b12fda..9cfda106 100644
 +        tiles: ProgressiveRegionTiles<'a>,
 +    },
 +}
-+
+ 
+-    while src.len() >= ProgressiveBlockHeader::SIZE {
+-        let header = ProgressiveBlockHeader::decode(&mut src)?;
 +/// Decodes a progressive bitmap stream one block at a time.
 +///
 +/// The iterator yields each block in wire order, and ends after the first error. A REGION block
@@ -540,7 +539,7 @@ index 50b12fda..9cfda106 100644
          let body_len = header
              .block_len
              .checked_sub(BLOCK_HEADER_SIZE_U32)
-@@ -1029,22 +1174,31 @@ pub fn decode_progressive_stream<'a>(data: &'a [u8]) -> DecodeResult<Vec<Progres
+@@ -1102,22 +1248,31 @@ pub fn decode_progressive_stream<'a>(data: &'a [u8]) -> DecodeResult<Vec<Progres
          let body_src = &mut ReadCursor::new(src.read_slice(body_len));
  
          let block = match header.block_type {
@@ -580,7 +579,7 @@ index 50b12fda..9cfda106 100644
  }
  
  /// Encode a progressive bitmap stream into bytes.
-@@ -1340,6 +1494,173 @@ mod tests {
+@@ -1414,6 +1569,176 @@ mod tests {
          }
      }
  
@@ -739,7 +738,10 @@ index 50b12fda..9cfda106 100644
 +        decode_progressive_stream(&encoded).unwrap_err();
 +
 +        // A REGION block carrying one quant, and a tile block naming a second one.
-+        let encoded = encode_progressive_stream(&[region(vec![simple_tile(0, 1), simple_tile(1, 0)])]).unwrap();
++        // The encoder rejects invalid indices. Corrupt the first tile's Y index on the wire.
++        let mut encoded = encode_progressive_stream(&[region(vec![simple_tile(0, 0), simple_tile(1, 0)])]).unwrap();
++        let first_tile = ProgressiveBlockHeader::SIZE + ProgressiveRegion::HEADER_SIZE + 8 + 5;
++        encoded[first_tile + ProgressiveBlockHeader::SIZE] = 1;
 +
 +        let Some(Ok(ProgressiveStreamBlock::Region { mut tiles, .. })) =
 +            decode_progressive_stream_blocks(&encoded).next()

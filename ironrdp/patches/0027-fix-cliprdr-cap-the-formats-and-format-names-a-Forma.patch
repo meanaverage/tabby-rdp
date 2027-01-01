@@ -5,22 +5,23 @@ Subject: [PATCH] fix(cliprdr): cap clipboard formats and format names
 
 ---
  crates/ironrdp-cliprdr/src/lib.rs             |  16 +-
- crates/ironrdp-cliprdr/src/pdu/format_list.rs |  72 +++++-
- .../tests/clipboard/format_list_limits.rs     | 239 ++++++++++++++++++
+ crates/ironrdp-cliprdr/src/pdu/format_list.rs |  57 ++++-
+ .../tests/clipboard/format_list_limits.rs     |  20 +-
  .../tests/clipboard/mod.rs                    |   1 +
- 4 files changed, 323 insertions(+), 5 deletions(-)
- create mode 100644 crates/ironrdp-testsuite-core/tests/clipboard/format_list_limits.rs
+ .../tests/clipboard/strict_limits.rs          | 239 ++++++++++++++++++
+ 5 files changed, 308 insertions(+), 25 deletions(-)
+ create mode 100644 crates/ironrdp-testsuite-core/tests/clipboard/strict_limits.rs
 
 diff --git a/crates/ironrdp-cliprdr/src/lib.rs b/crates/ironrdp-cliprdr/src/lib.rs
-index 6cd86e1c..ce58ffc8 100644
+index 05467020..3a204b43 100644
 --- a/crates/ironrdp-cliprdr/src/lib.rs
 +++ b/crates/ironrdp-cliprdr/src/lib.rs
 @@ -850,7 +850,21 @@ impl<R: Role> Cliprdr<R> {
          // because the remote rejected our clipboard and no further responses for
          // those requests will arrive.
  
--        let formats = format_list.get_formats(self.are_long_format_names_enabled())?;
-+        let formats = match format_list.get_formats(self.are_long_format_names_enabled()) {
+-        let formats = format_list.received_formats(self.are_long_format_names_enabled())?;
++        let formats = if R::is_server() { format_list.received_formats(self.are_long_format_names_enabled())? } else { match format_list.get_formats(self.are_long_format_names_enabled()) {
 +            Ok(formats) => formats,
 +            Err(error) => {
 +                // [MS-RDPECLIP] 2.2.3.2 - CB_RESPONSE_FAIL: the Format List was not processed. One that
@@ -34,12 +35,12 @@ index 6cd86e1c..ce58ffc8 100644
 +                    FormatListResponse::Fail,
 +                ))]);
 +            }
-+        };
++        }};
  
          // Notify backend of available formats
          self.backend.on_remote_copy(&formats);
 diff --git a/crates/ironrdp-cliprdr/src/pdu/format_list.rs b/crates/ironrdp-cliprdr/src/pdu/format_list.rs
-index 9bcf9a52..ba13cc13 100644
+index 33a057c7..78311989 100644
 --- a/crates/ironrdp-cliprdr/src/pdu/format_list.rs
 +++ b/crates/ironrdp-cliprdr/src/pdu/format_list.rs
 @@ -1,7 +1,7 @@
@@ -72,7 +73,7 @@ index 9bcf9a52..ba13cc13 100644
  /// Clipboard format id.
  ///
  /// [Standard clipboard formats](https://learn.microsoft.com/en-us/windows/win32/dataxchg/standard-clipboard-formats)
-@@ -329,6 +343,10 @@ impl FormatList<'_> {
+@@ -325,23 +339,23 @@ impl FormatList<'_> {
          Self::new_impl(formats, use_long_format, true)
      }
  
@@ -81,9 +82,29 @@ index 9bcf9a52..ba13cc13 100644
 +    /// Fails for a list of more than [`MAX_FORMAT_COUNT`] formats, or with a name longer than
 +    /// [`MAX_FORMAT_NAME_LENGTH`] characters.
      pub fn get_formats(&self, use_long_format: bool) -> PduResult<Vec<ClipboardFormat>> {
+-        self.decode_formats(use_long_format, usize::MAX, usize::MAX)
++        self.decode_formats(use_long_format, false)
+     }
+ 
+     /// Takes a prefix of a remote offer, stopping before the first entry that exceeds either receive limit.
+     pub(crate) fn received_formats(&self, use_long_format: bool) -> PduResult<Vec<ClipboardFormat>> {
+-        const MAX_FORMAT_COUNT: usize = 1024;
+-        // UTF-16 code units or ANSI bytes, excluding the terminator.
+-        const MAX_NAME_UNITS: usize = 1024;
+-        self.decode_formats(use_long_format, MAX_FORMAT_COUNT, MAX_NAME_UNITS)
++        self.decode_formats(use_long_format, true)
+     }
+ 
+     fn decode_formats(
+         &self,
+         use_long_format: bool,
+-        max_formats: usize,
+-        max_name_units: usize,
++        prefix: bool,
+     ) -> PduResult<Vec<ClipboardFormat>> {
          let mut src = ReadCursor::new(self.encoded_formats.as_ref());
          let charset = if self.use_ascii {
-@@ -339,13 +357,17 @@ impl FormatList<'_> {
+@@ -352,23 +366,29 @@ impl FormatList<'_> {
  
          if use_long_format {
              // Minimal `CLIPRDR_LONG_FORMAT_NAME` size (id + null-terminated name)
@@ -92,30 +113,48 @@ index 9bcf9a52..ba13cc13 100644
  
              let mut formats = Vec::with_capacity(16);
  
--            while src.len() >= MINIMAL_FORMAT_SIZE {
-+            while src.len() >= minimal_format_size {
+             let unit_size = if self.use_ascii { 1 } else { 2 };
+-            while formats.len() < max_formats && MINIMAL_FORMAT_SIZE <= src.len() {
++            while minimal_format_size <= src.len() {
 +                if formats.len() == MAX_FORMAT_COUNT {
++                    if prefix { break; }
 +                    return Err(decode_err!(too_many_formats(&src)));
 +                }
-+
                  let id = src.read_u32();
--                let name = read_string_from_cursor(&mut src, charset, true).map_err(|e| decode_err!(e))?;
-+                let name = read_format_name(&mut src, charset).map_err(|e| decode_err!(e))?;
+                 // A name can run to the end of the PDU without a terminator.
+                 // If more units remain, look for the terminator only within the accepted prefix.
+-                if max_name_units < src.len() / unit_size
++                if MAX_FORMAT_NAME_LENGTH < src.len() / unit_size
+                     && !src
+                         .remaining()
+                         .chunks_exact(unit_size)
+-                        .take(max_name_units + 1)
++                        .take(MAX_FORMAT_NAME_LENGTH + 1)
+                         .any(|unit| unit.iter().all(|&byte| byte == 0))
+                 {
+-                    break;
++                    if prefix { break; }
++                    let error: DecodeError = invalid_field_err!(FormatList::NAME, "formatListData", "format name exceeds MAX_FORMAT_NAME_LENGTH", in: src);
++                    return Err(decode_err!(error));
+                 }
+                 let name = read_string_from_cursor(&mut src, charset, true).map_err(|e| decode_err!(e))?;
  
-                 let format = ClipboardFormat::new(ClipboardFormatId::new(id)).with_name(ClipboardFormatName::new(name));
+@@ -379,8 +399,13 @@ impl FormatList<'_> {
  
-@@ -356,6 +378,10 @@ impl FormatList<'_> {
+             Ok(formats)
          } else {
-             let items_count = src.len() / Self::SHORT_FORMAT_SIZE;
- 
-+            if items_count > MAX_FORMAT_COUNT {
+-            let items_count = max_formats.min(src.len() / Self::SHORT_FORMAT_SIZE);
++            let items_count = src.len() / Self::SHORT_FORMAT_SIZE;
++
++            if !prefix && items_count > MAX_FORMAT_COUNT {
 +                return Err(decode_err!(too_many_formats(&src)));
 +            }
-+
+ 
++            let items_count = items_count.min(MAX_FORMAT_COUNT);
              let mut formats = Vec::with_capacity(items_count);
  
              for _ in 0..items_count {
-@@ -375,6 +401,44 @@ impl FormatList<'_> {
+@@ -439,6 +464,10 @@ impl<'de> Decode<'de> for FormatList<'de> {
      }
  }
  
@@ -123,48 +162,90 @@ index 9bcf9a52..ba13cc13 100644
 +    invalid_field_err!(FormatList::NAME, "formatListData", "format count exceeds MAX_FORMAT_COUNT", in: src)
 +}
 +
-+/// Reads a null-terminated format name of at most [`MAX_FORMAT_NAME_LENGTH`] characters. A name that
-+/// runs to the end of the list without a terminator is read to its end.
-+fn read_format_name(src: &mut ReadCursor<'_>, charset: CharacterSet) -> DecodeResult<String> {
-+    // The terminator is looked for among the first MAX_FORMAT_NAME_LENGTH + 1 characters only: a longer
-+    // name is refused without going through it.
-+    let (terminated, characters_left) = match charset {
-+        CharacterSet::Unicode => (
-+            src.remaining()
-+                .chunks_exact(2)
-+                .take(MAX_FORMAT_NAME_LENGTH + 1)
-+                .any(|character| character == [0, 0]),
-+            src.len() / 2,
-+        ),
-+        CharacterSet::Ansi => (
-+            src.remaining()
-+                .iter()
-+                .take(MAX_FORMAT_NAME_LENGTH + 1)
-+                .any(|&character| character == 0),
-+            src.len(),
-+        ),
-+    };
-+
-+    if !terminated && characters_left > MAX_FORMAT_NAME_LENGTH {
-+        return Err(invalid_field_err!(
-+            FormatList::NAME,
-+            "wszFormatName",
-+            "format name exceeds MAX_FORMAT_NAME_LENGTH",
-+            in: src
-+        ));
-+    }
-+
-+    read_string_from_cursor(src, charset, true)
-+}
-+
- impl<'de> Decode<'de> for FormatList<'de> {
-     fn decode(src: &mut ReadCursor<'de>) -> DecodeResult<Self> {
-         let header = PartialHeader::decode(src)?;
+ impl Encode for FormatList<'_> {
+     fn encode(&self, dst: &mut WriteCursor<'_>) -> EncodeResult<()> {
+         let header_flags = if self.use_ascii {
 diff --git a/crates/ironrdp-testsuite-core/tests/clipboard/format_list_limits.rs b/crates/ironrdp-testsuite-core/tests/clipboard/format_list_limits.rs
+index d53d39d3..acebc357 100644
+--- a/crates/ironrdp-testsuite-core/tests/clipboard/format_list_limits.rs
++++ b/crates/ironrdp-testsuite-core/tests/clipboard/format_list_limits.rs
+@@ -106,21 +106,21 @@ fn oversized_first_copy_completes_initialization_and_the_next_copy_replaces_it()
+ #[rstest]
+ #[case::unicode(FormatList::new_unicode, "\u{10400}".repeat(512))]
+ #[case::ansi(FormatList::new_ascii, "\u{e9}".repeat(512))]
+-fn stops_before_an_overlong_name(#[case] encode: Encoder, #[case] at_limit: String) {
++fn rejects_an_offer_with_an_overlong_name(#[case] encode: Encoder, #[case] at_limit: String) {
+     let formats = [
+         named(0xC001, &at_limit),
+         named(0xC002, &format!("{at_limit}x")),
+         named(0xC003, "suffix"),
+     ];
+     let list = encode(&formats, true).unwrap();
+-    assert_eq!(list.get_formats(true).unwrap(), formats);
++    assert!(list.get_formats(true).is_err());
+     let mut client = init_ready_client_with_backend(Box::<RemoteCopies>::default());
+     let bytes = ironrdp_core::encode_vec(&ClipboardPdu::FormatList(list)).unwrap();
+     assert_eq!(
+         format_list_responses(&client.process(&bytes).unwrap()),
+-        [FormatListResponse::Ok]
++        [FormatListResponse::Fail]
+     );
+-    assert_eq!(client.downcast_backend::<RemoteCopies>().unwrap().0, [&formats[..1]]);
++    assert_eq!(client.downcast_backend::<RemoteCopies>().unwrap().0, [&formats[..0]]);
+ }
+ 
+ // oracle: mutant allocating and dispatching the entire fixed-width format list.
+@@ -133,13 +133,13 @@ fn bounds_short_format_lists() {
+         .unwrap();
+     let formats = vec![unnamed(ClipboardFormatId::CF_DIB); 1025];
+     let list = FormatList::new_unicode(&formats, false).unwrap();
+-    assert_eq!(list.get_formats(false).unwrap(), formats);
++    assert!(list.get_formats(false).is_err());
+     let bytes = ironrdp_core::encode_vec(&ClipboardPdu::FormatList(list)).unwrap();
+     assert_eq!(
+         format_list_responses(&client.process(&bytes).unwrap()),
+-        [FormatListResponse::Ok]
++        [FormatListResponse::Fail]
+     );
+-    assert_eq!(client.downcast_backend::<RemoteCopies>().unwrap().0, [&formats[..1024]]);
++    assert_eq!(client.downcast_backend::<RemoteCopies>().unwrap().0, [&formats[..0]]);
+ }
+ 
+ // oracle: mutant treating invalid UTF-16 within the accepted prefix as the end of the offer.
+@@ -148,8 +148,8 @@ fn reports_decode_errors_within_the_prefix() {
+     let mut client = init_ready_client_with_backend(Box::<RemoteCopies>::default());
+     // CB_FORMAT_LIST with one UTF-16 name containing an unpaired high surrogate.
+     let bytes = [2, 0, 0, 0, 8, 0, 0, 0, 1, 0xc0, 0, 0, 0, 0xd8, 0, 0];
+-    assert!(client.process(&bytes).is_err());
+-    assert!(client.downcast_backend::<RemoteCopies>().unwrap().0.is_empty());
++    assert_eq!(format_list_responses(&client.process(&bytes).unwrap()), [FormatListResponse::Fail]);
++    assert!(client.downcast_backend::<RemoteCopies>().unwrap().0 == vec![Vec::<ClipboardFormat>::new()]);
+ }
+ 
+ // oracle: mutant accepting an unterminated name of any length, or retaining a stale clipboard offer.
+@@ -169,7 +169,7 @@ fn an_overlong_unterminated_first_name_replaces_the_previous_offer_with_an_empty
+     bytes.extend(core::iter::repeat_n(b'x', 1025));
+     assert_eq!(
+         format_list_responses(&client.process(&bytes).unwrap()),
+-        [FormatListResponse::Ok]
++        [FormatListResponse::Fail]
+     );
+     assert_eq!(client.downcast_backend::<RemoteCopies>().unwrap().0, [&normal[..], &[]]);
+ }
+diff --git a/crates/ironrdp-testsuite-core/tests/clipboard/mod.rs b/crates/ironrdp-testsuite-core/tests/clipboard/mod.rs
+index 50440f5f..6a46e220 100644
+--- a/crates/ironrdp-testsuite-core/tests/clipboard/mod.rs
++++ b/crates/ironrdp-testsuite-core/tests/clipboard/mod.rs
+@@ -535,3 +535,4 @@ fn file_list_pdu_ms() {
+ 
+     assert_eq!(&encoded, input);
+ }
++mod strict_limits;
+diff --git a/crates/ironrdp-testsuite-core/tests/clipboard/strict_limits.rs b/crates/ironrdp-testsuite-core/tests/clipboard/strict_limits.rs
 new file mode 100644
 index 00000000..44c5893c
 --- /dev/null
-+++ b/crates/ironrdp-testsuite-core/tests/clipboard/format_list_limits.rs
++++ b/crates/ironrdp-testsuite-core/tests/clipboard/strict_limits.rs
 @@ -0,0 +1,239 @@
 +//! What a Format List PDU may carry: at most [`MAX_FORMAT_COUNT`] formats, with names of at most
 +//! [`MAX_FORMAT_NAME_LENGTH`] characters. A list over these limits is answered with
@@ -405,15 +486,3 @@ index 00000000..44c5893c
 +    );
 +    assert_eq!(*copies.lock().unwrap(), [Vec::<ClipboardFormat>::new()]);
 +}
-diff --git a/crates/ironrdp-testsuite-core/tests/clipboard/mod.rs b/crates/ironrdp-testsuite-core/tests/clipboard/mod.rs
-index 716c8136..d3bf3a65 100644
---- a/crates/ironrdp-testsuite-core/tests/clipboard/mod.rs
-+++ b/crates/ironrdp-testsuite-core/tests/clipboard/mod.rs
-@@ -7,6 +7,7 @@ mod file_list_format;
- mod file_transfer_capabilities;
- mod format;
- mod format_data_correlation;
-+mod format_list_limits;
- mod lock_lifecycle;
- mod lock_strategy;
- mod lock_timeout;
