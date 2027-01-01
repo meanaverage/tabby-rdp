@@ -1,199 +1,341 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: meanaverage <18336095+meanaverage@users.noreply.github.com>
-Date: Fri, 1 Jan 2027 08:21:39 -0800
-Subject: [PATCH] fix(session): retain the latest web resize until display
- control is ready
+From: johnsu <1093994+johnsu@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 13:17:56 -0800
+Subject: [PATCH] fix(web): hold a resize until Display Control is ready
+ (#2626)
 
-Keep a single pending layout for TCP sessions that opt in. Check it after processing slow-path messages and consume it when it can be encoded.
+A `resize` asked for before the server's Display Control capabilities
+arrived was dropped: `ActiveStage::encode_resize` returns `None` until
+then, and the session only logged "Resize event ignored". MS-RDPEDISP
+2.2.2.1 has the client fit a monitor layout to those capabilities, which
+arrive a moment after the session becomes active. That is when an
+application sends its first layout, with its size and scale, so the
+first layout was the one most likely to be lost.
+
+The session now holds the last resize asked for while Display Control is
+configured but not ready (`display_control_ready() == Some(false)`). The
+Display Control client's capabilities callback sends it in reply to the
+capabilities PDU, fitted to them (MS-RDPEDISP 3.2.5.2). A later resize
+replaces a held one, a held layout is sent once, and one that cannot be
+encoded is logged and dropped rather than failing the channel. Without
+Display Control, a resize is still ignored.
+
+Tested with unit tests that feed an encoded DISPLAYCONTROL_CAPS_PDU to a
+`DisplayControlClient` built with the session's callback and decode the
+layout it sends back.
+
+(cherry picked from commit 888258e52ad35a79d5419144420ddb526ffb6698)
 ---
- crates/ironrdp-session/src/active_stage.rs | 115 +++++++++++++++++++--
- crates/ironrdp-web/src/session.rs          |   4 +-
- 2 files changed, 109 insertions(+), 10 deletions(-)
+ crates/ironrdp-web/src/held_layout.rs         | 192 ++++++++++++++++++
+ crates/ironrdp-web/src/lib.rs                 |   1 +
+ .../ironrdp-web/src/monitor_layout_tests.rs   |   1 +
+ crates/ironrdp-web/src/session.rs             |  17 +-
+ 4 files changed, 210 insertions(+), 1 deletion(-)
+ create mode 100644 crates/ironrdp-web/src/held_layout.rs
 
-diff --git a/crates/ironrdp-session/src/active_stage.rs b/crates/ironrdp-session/src/active_stage.rs
-index 7ca44218..367dddfc 100644
---- a/crates/ironrdp-session/src/active_stage.rs
-+++ b/crates/ironrdp-session/src/active_stage.rs
-@@ -46,7 +46,15 @@ fn to_bulk_compression_type(compression_type: CompressionType) -> BulkCompressio
-     }
- }
- 
-+struct PendingResize {
-+    width: u32,
-+    height: u32,
-+    scale_factor: Option<u32>,
-+    physical_dims: Option<(u32, u32)>,
+diff --git a/crates/ironrdp-web/src/held_layout.rs b/crates/ironrdp-web/src/held_layout.rs
+new file mode 100644
+index 00000000..7cb17406
+--- /dev/null
++++ b/crates/ironrdp-web/src/held_layout.rs
+@@ -0,0 +1,192 @@
++//! The monitor layout asked for before the Display Control channel is ready.
++//!
++//! [MS-RDPEDISP] 2.2.2.1 has the client fit a monitor layout to the server's capabilities, which arrive on the channel
++//! a moment after the session becomes active.
++//! A layout asked for earlier is held and sent when they arrive, instead of being dropped.
++//!
++//! [MS-RDPEDISP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpedisp/8989a211-984e-4ecc-80f3-60694fc4b476
++
++use std::sync::{Arc, Mutex, PoisonError};
++
++use ironrdp::displaycontrol::pdu::{DisplayControlCapabilities, DisplayControlMonitorLayout, DisplayControlPdu};
++use ironrdp::dvc::DvcMessage;
++use ironrdp_pdu::PduResult;
++use tracing::{debug, warn};
++
++/// A single primary monitor, as `resize` asks for one.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(crate) struct LayoutRequest {
++    pub(crate) width: u32,
++    pub(crate) height: u32,
++    pub(crate) scale_factor: Option<u32>,
++    pub(crate) physical_size: Option<(u32, u32)>,
 +}
 +
- pub struct ActiveStage {
-+    pending_resize: Option<PendingResize>,
-     x224_processor: x224::Processor,
-     fast_path_processor: fast_path::Processor,
-     /// Shared server-to-client compression history across all output transports.
-@@ -106,6 +114,7 @@ impl ActiveStageBuilder {
-         .build();
- 
-         ActiveStage {
-+            pending_resize: None,
-             x224_processor,
-             fast_path_processor,
-             bulk_decompressor: new_bulk_decompressor(compression_type),
-@@ -301,6 +310,10 @@ impl ActiveStage {
-                     stage_outputs.push(ActiveStageOutput::WindowSurfaceUpdates(window_updates));
-                 }
- 
-+                // Display Control capabilities arrive over DRDYNVC on the slow path.
-+                if let Some(frame) = self.flush_resize() {
-+                    stage_outputs.push(ActiveStageOutput::ResponseFrame(frame?));
-+                }
-                 (stage_outputs, processor_updates)
-             }
-         };
-@@ -852,6 +865,36 @@ impl ActiveStage {
-         None
-     }
- 
-+    /// Send a TCP resize now or retain only the latest layout until Display Control is ready.
-+    pub fn queue_resize(
-+        &mut self,
-+        width: u32,
-+        height: u32,
-+        scale_factor: Option<u32>,
-+        physical_dims: Option<(u32, u32)>,
-+    ) -> Option<SessionResult<Vec<u8>>> {
-+        self.pending_resize = Some(PendingResize {
++/// The last layout asked for while Display Control was not ready.
++///
++/// The session holds it, and the Display Control channel sends it when the server's capabilities arrive.
++#[derive(Clone, Default)]
++pub(crate) struct HeldLayout(Arc<Mutex<Option<LayoutRequest>>>);
++
++impl HeldLayout {
++    /// Holds `request` in place of any layout held before it.
++    pub(crate) fn hold(&self, request: LayoutRequest) {
++        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(request);
++    }
++
++    /// The callback a `DisplayControlClient` runs when the server's capabilities arrive, which sends the held layout.
++    pub(crate) fn on_capabilities(
++        &self,
++    ) -> impl Fn(DisplayControlCapabilities) -> PduResult<Vec<DvcMessage>> + Send + 'static {
++        let held = self.clone();
++        move |capabilities| Ok(held.messages_for(&capabilities))
++    }
++
++    /// The held layout fitted to the server's `capabilities`, as the messages that send it.
++    ///
++    /// Returns none when no layout is held, or when the held one cannot be sent, which leaves the session at its
++    /// current layout rather than ending it.
++    fn messages_for(&self, capabilities: &DisplayControlCapabilities) -> Vec<DvcMessage> {
++        let Some(request) = self.0.lock().unwrap_or_else(PoisonError::into_inner).take() else {
++            return Vec::new();
++        };
++        let layout = DisplayControlMonitorLayout::new_single_primary_monitor(
++            request.width,
++            request.height,
++            request.scale_factor,
++            request.physical_size,
++        )
++        .and_then(|layout| layout.fit_to_capabilities(capabilities));
++        match layout {
++            Ok(layout) => {
++                debug!(?request, "Sending the monitor layout held for Display Control");
++                vec![Box::new(DisplayControlPdu::from(layout))]
++            }
++            Err(error) => {
++                warn!(?request, %error, "The monitor layout held for Display Control cannot be sent");
++                Vec::new()
++            }
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use ironrdp::displaycontrol::client::DisplayControlClient;
++    use ironrdp::displaycontrol::pdu::MonitorLayoutEntry;
++    use ironrdp::dvc::DvcProcessor as _;
++
++    use super::*;
++
++    const CHANNEL_ID: u32 = 7;
++
++    fn request(width: u32, height: u32, scale_factor: Option<u32>) -> LayoutRequest {
++        LayoutRequest {
 +            width,
 +            height,
 +            scale_factor,
-+            physical_dims,
-+        });
-+        self.flush_resize()
-+    }
-+
-+    fn flush_resize(&mut self) -> Option<SessionResult<Vec<u8>>> {
-+        let pending = self.pending_resize.as_ref()?;
-+        if self.display_control_ready() != Some(true) {
-+            return None;
++            physical_size: None,
 +        }
-+        self.encode_resize(
-+            pending.width,
-+            pending.height,
-+            pending.scale_factor,
-+            pending.physical_dims,
-+        )
 +    }
 +
-     /// Fully encodes a resize request for sending over the Display Control Virtual Channel.
-     ///
-     /// If the Display Control Virtual Channel is not available, not yet connected, or has not
-@@ -875,6 +918,7 @@ impl ActiveStage {
-         scale_factor: Option<u32>,
-         physical_dims: Option<(u32, u32)>,
-     ) -> Option<SessionResult<Vec<u8>>> {
-+        self.pending_resize = None;
-         let prepared = self.prepare_resize(width, height, scale_factor, physical_dims)?;
-         Some(prepared.and_then(|batch| self.encode_dvc_batch_over_tcp(batch)))
-     }
-@@ -1990,7 +2034,70 @@ mod tests {
-         assert!(stage.reliable_udp_dvc_tunnel_in_use());
-     }
- 
-+    fn receive_display_caps(stage: &mut ActiveStage) {
-+        let display_caps = DisplayControlPdu::Caps(DisplayControlCapabilities::new(1, 3840, 2400).unwrap());
-+        process_drdynvc_pdu(
-+            stage.get_svc_processor_mut::<DrdynvcClient>().unwrap(),
-+            DrdynvcServerPdu::Data(DrdynvcDataPdu::Data(DataPdu::new(
-+                1,
-+                encode_vec(&display_caps).unwrap(),
-+            ))),
-+        );
-+    }
-+
-+    #[test]
-+    fn resize_before_caps_is_sent_once() {
-+        let mut stage = active_stage_before_display_caps();
-+        assert!(stage.queue_resize(1024, 768, None, None).is_none());
-+        assert!(stage.flush_resize().is_none());
-+        receive_display_caps(&mut stage);
-+        let expected = active_stage_with_ready_dvcs()
-+            .encode_resize(1024, 768, None, None)
++    /// The monitors a Display Control client sends when `capabilities` arrive, decoded as the server reads them.
++    fn sent_on(held: &HeldLayout, capabilities: DisplayControlCapabilities) -> Vec<MonitorLayoutEntry> {
++        let mut client = DisplayControlClient::new(held.on_capabilities());
++        let caps = ironrdp_core::encode_vec(&DisplayControlPdu::Caps(capabilities)).unwrap();
++        client
++            .process(CHANNEL_ID, &caps)
 +            .unwrap()
++            .iter()
++            .flat_map(|message| {
++                let bytes = ironrdp_core::encode_vec(message.as_ref()).unwrap();
++                match ironrdp_core::decode::<DisplayControlPdu>(&bytes).unwrap() {
++                    DisplayControlPdu::MonitorLayout(layout) => layout.monitors().to_vec(),
++                    DisplayControlPdu::Caps(_) => panic!("a client sends no capabilities"),
++                }
++            })
++            .collect()
++    }
++
++    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
++    #[cfg_attr(not(target_arch = "wasm32"), test)]
++    fn a_resize_after_capabilities_is_immediate_and_does_not_replay_the_first_layout() {
++        let held = HeldLayout::default();
++        held.hold(request(1280, 720, Some(100)));
++        let mut client = DisplayControlClient::new(held.on_capabilities());
++        let caps =
++            ironrdp_core::encode_vec(&DisplayControlPdu::Caps(DisplayControlCapabilities::single_monitor())).unwrap();
++        assert_eq!(client.process(CHANNEL_ID, &caps).unwrap().len(), 1);
++        assert!(client.ready());
++        let next = client
++            .encode_single_primary_monitor(CHANNEL_ID, 1920, 1080, Some(150), Some((339, 191)))
 +            .unwrap();
-+        assert_eq!(stage.flush_resize().unwrap().unwrap(), expected);
-+        assert!(stage.flush_resize().is_none());
++        assert_eq!(next.len(), 1);
++        assert!(client.process(CHANNEL_ID, &caps).unwrap().is_empty());
 +    }
 +
-+    #[test]
-+    fn only_the_latest_layout_survives_until_caps() {
-+        let mut stage = active_stage_before_display_caps();
-+        assert!(stage.queue_resize(1024, 768, None, None).is_none());
-+        assert!(stage.queue_resize(1600, 900, Some(150), Some((282, 159))).is_none());
-+        receive_display_caps(&mut stage);
-+        let expected = active_stage_with_ready_dvcs()
-+            .encode_resize(1600, 900, Some(150), Some((282, 159)))
-+            .unwrap()
-+            .unwrap();
-+        assert_eq!(stage.flush_resize().unwrap().unwrap(), expected);
-+        assert!(stage.flush_resize().is_none());
++    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
++    #[cfg_attr(not(target_arch = "wasm32"), test)]
++    fn a_layout_held_before_the_capabilities_is_sent_when_they_arrive() {
++        // oracle: spec MS-RDPEDISP §2.2.2.1 - the client adheres to the capabilities when sending a layout,
++        // so a layout asked for before them is sent once they arrive.
++        let held = HeldLayout::default();
++        held.hold(request(1920, 1080, Some(150)));
++
++        let monitors = sent_on(&held, DisplayControlCapabilities::single_monitor());
++
++        assert_eq!(monitors.len(), 1);
++        assert!(monitors[0].is_primary());
++        assert_eq!(monitors[0].dimensions(), (1920, 1080));
++        assert_eq!(monitors[0].desktop_scale_factor(), Some(150));
 +    }
 +
-+    #[test]
-+    fn ready_resize_supersedes_any_unflushed_layout() {
-+        let mut stage = active_stage_before_display_caps();
-+        assert!(stage.queue_resize(1024, 768, None, None).is_none());
-+        receive_display_caps(&mut stage);
-+        let expected = active_stage_with_ready_dvcs()
-+            .encode_resize(1600, 900, None, None)
-+            .unwrap()
-+            .unwrap();
-+        assert_eq!(stage.queue_resize(1600, 900, None, None).unwrap().unwrap(), expected);
-+        assert!(stage.flush_resize().is_none());
++    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
++    #[cfg_attr(not(target_arch = "wasm32"), test)]
++    fn only_the_last_layout_held_is_sent_and_only_once() {
++        // oracle: reference crates/ironrdp-client/src/rdp.rs - the native client's resize queue keeps only the
++        // latest request while Display Control is not ready.
++        let held = HeldLayout::default();
++        held.hold(request(1280, 720, Some(100)));
++        held.hold(request(1600, 900, Some(125)));
++
++        let monitors = sent_on(&held, DisplayControlCapabilities::single_monitor());
++
++        assert_eq!(monitors.len(), 1);
++        assert_eq!(monitors[0].dimensions(), (1600, 900));
++        assert_eq!(monitors[0].desktop_scale_factor(), Some(125));
++        // oracle: mutant sending a held layout again when the server reopens the channel.
++        assert!(sent_on(&held, DisplayControlCapabilities::single_monitor()).is_empty());
 +    }
 +
-+    #[test]
-+    fn capabilities_alone_do_not_request_a_layout() {
-+        assert!(active_stage_with_ready_dvcs().flush_resize().is_none());
++    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
++    #[cfg_attr(not(target_arch = "wasm32"), test)]
++    fn nothing_is_sent_when_no_layout_is_held() {
++        // oracle: mutant sending a layout nobody asked for.
++        assert!(sent_on(&HeldLayout::default(), DisplayControlCapabilities::single_monitor()).is_empty());
 +    }
 +
-     fn active_stage_with_ready_dvcs() -> ActiveStage {
-+        let mut stage = active_stage_before_display_caps();
-+        receive_display_caps(&mut stage);
-+        stage
++    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
++    #[cfg_attr(not(target_arch = "wasm32"), test)]
++    fn a_held_layout_is_fitted_to_the_servers_capabilities() {
++        // oracle: spec MS-RDPEDISP §3.2.5.2 - the layout's area MUST NOT exceed
++        // MaxNumMonitors * MaxMonitorAreaFactorA * MaxMonitorAreaFactorB.
++        let held = HeldLayout::default();
++        held.hold(request(3840, 2160, Some(100)));
++
++        let monitors = sent_on(&held, DisplayControlCapabilities::new(1, 1920, 1080).unwrap());
++
++        let (width, height) = monitors[0].dimensions();
++        assert!(u64::from(width) * u64::from(height) <= 1920 * 1080);
 +    }
 +
-+    fn active_stage_before_display_caps() -> ActiveStage {
-         let mut drdynvc = DrdynvcClient::new()
-             .with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new())))
-             .with_dynamic_channel(RdpeiClient::default());
-@@ -2007,14 +2114,6 @@ mod tests {
-             DrdynvcServerPdu::Create(CreateRequestPdu::new(2, ironrdp_rdpei::CHANNEL_NAME.to_owned())),
-         );
- 
--        let display_caps = DisplayControlPdu::Caps(DisplayControlCapabilities::new(1, 3840, 2400).unwrap());
--        process_drdynvc_pdu(
--            &mut drdynvc,
--            DrdynvcServerPdu::Data(DrdynvcDataPdu::Data(DataPdu::new(
--                1,
--                encode_vec(&display_caps).unwrap(),
--            ))),
--        );
-         process_drdynvc_pdu(
-             &mut drdynvc,
-             DrdynvcServerPdu::Data(DrdynvcDataPdu::Data(DataPdu::new(
++    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
++    #[cfg_attr(not(target_arch = "wasm32"), test)]
++    fn a_held_layout_display_control_cannot_take_is_dropped() {
++        // oracle: spec MS-RDPEDISP §2.2.2.2.1 - a monitor's height is at least 200 pixels.
++        // oracle: mutant failing the channel, and with it the session, over a layout that cannot be sent.
++        let held = HeldLayout::default();
++        held.hold(request(1920, 100, Some(100)));
++
++        assert!(sent_on(&held, DisplayControlCapabilities::single_monitor()).is_empty());
++    }
++}
+diff --git a/crates/ironrdp-web/src/lib.rs b/crates/ironrdp-web/src/lib.rs
+index 476ac897..aa16493f 100644
+--- a/crates/ironrdp-web/src/lib.rs
++++ b/crates/ironrdp-web/src/lib.rs
+@@ -29,6 +29,7 @@ mod entra;
+ mod error;
+ mod h264;
+ mod external_h264;
++mod held_layout;
+ mod image;
+ mod input;
+ mod network_client;
+diff --git a/crates/ironrdp-web/src/monitor_layout_tests.rs b/crates/ironrdp-web/src/monitor_layout_tests.rs
+index 0443748d..bf6ab1cc 100644
+--- a/crates/ironrdp-web/src/monitor_layout_tests.rs
++++ b/crates/ironrdp-web/src/monitor_layout_tests.rs
+@@ -170,6 +170,7 @@ async fn callback_receives_initial_changed_and_reactivated_layouts() {
+         camera_callback: None,
+         camera: None,
+         monitor_layout_callback: Some(callback),
++        held_layout: HeldLayout::default(),
+         input_events_rx: RefCell::new(Some(input_events_rx)),
+         // The connection sequence already read the first frame, so the session must read it before the socket.
+         rdp_reader: RefCell::new(Some((reader, BytesMut::from(leftover.as_slice())))),
 diff --git a/crates/ironrdp-web/src/session.rs b/crates/ironrdp-web/src/session.rs
-index 4fe7f637..2cdab2be 100644
+index 4fe7f637..60558bf0 100644
 --- a/crates/ironrdp-web/src/session.rs
 +++ b/crates/ironrdp-web/src/session.rs
-@@ -1447,10 +1447,10 @@ impl iron_remote_desktop::Session for Session {
-                             if width == 0 || height == 0 {
-                                 warn!("Resize event ignored: width or height is zero");
+@@ -11,6 +11,7 @@ use crate::credentials::{Logon, describe_js_value};
+ use crate::drive::{DriveReply, DriveSpec, WasmDriveBackend, WasmDriveProxy};
+ use crate::shared_drive::{JsDriveFs, SharedDrive};
+ use crate::error::IronError;
++use crate::held_layout::{HeldLayout, LayoutRequest};
+ use crate::image::extract_partial_image;
+ use crate::input::InputTransaction;
+ use crate::network_client::WasmNetworkClient;
+@@ -846,6 +847,7 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
+         }
+ 
+         let use_display_control = self.0.borrow().use_display_control;
++        let held_layout = HeldLayout::default();
+ 
+         // Camera redirection (RDPECAM) when a callback takes the capture requests.
+         let camera_callback = self.0.borrow().camera_callback.clone();
+@@ -886,6 +888,7 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
+             computer_name: client_name.clone(),
+             use_display_control,
+             use_h264: h264_decoder.is_some(),
++            held_layout: held_layout.clone(),
+             audio_backend: audio_playback_callback
+                 .is_some()
+                 .then(|| crate::audio::WasmAudioBackend::new(input_events_tx.clone())),
+@@ -925,6 +928,7 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
+             monitor_layout_callback,
+             drive_request_callback,
+             h264_decoder,
++            held_layout,
+ 
+             input_events_rx: RefCell::new(Some(input_events_rx)),
+             rdp_reader: RefCell::new(Some((rdp_reader, leftover))),
+@@ -1106,6 +1110,8 @@ pub(crate) struct Session {
+     monitor_layout_callback: Option<js_sys::Function>,
+     drive_request_callback: Option<js_sys::Function>,
+     h264_decoder: Option<JsValue>,
++    /// A resize asked for before Display Control was ready, which the channel sends once it is.
++    held_layout: HeldLayout,
+ 
+     // Consumed when `run` is called
+     input_events_rx: RefCell<Option<mpsc::UnboundedReceiver<RdpInputEvent>>>,
+@@ -1449,6 +1455,11 @@ impl iron_remote_desktop::Session for Session {
                                  Vec::new()
--                            } else if let Some(response_frame) = active_stage.encode_resize(width, height, scale_factor, physical_size) {
-+                            } else if let Some(response_frame) = active_stage.queue_resize(width, height, scale_factor, physical_size) {
+                             } else if let Some(response_frame) = active_stage.encode_resize(width, height, scale_factor, physical_size) {
                                  vec![ActiveStageOutput::ResponseFrame(response_frame?)]
++                            } else if active_stage.display_control_ready() == Some(false) {
++                                // UNTESTED: no test sends an early resize through this loop; `HeldLayout` is tested.
++                                debug!("Resize held until the Display Control capabilities arrive");
++                                self.held_layout.hold(LayoutRequest { width, height, scale_factor, physical_size });
++                                Vec::new()
                              } else {
--                                debug!("Resize event ignored");
-+                                debug!("Waiting for Display Control capabilities");
+                                 debug!("Resize event ignored");
                                  Vec::new()
-                             }
-                         },
+@@ -2478,6 +2489,8 @@ struct ConnectParams {
+     computer_name: String,
+     use_display_control: bool,
+     use_h264: bool,
++    /// The layout the Display Control channel sends when the server's capabilities arrive.
++    held_layout: HeldLayout,
+     audio_backend: Option<crate::audio::WasmAudioBackend>,
+     camera_channels: Option<crate::camera::CameraChannels>,
+     /// The WebCodecs codec string to decode H.264 with, and where to announce finished pictures.
+@@ -2595,6 +2608,7 @@ async fn connect(
+         shared_drive,
+         computer_name,
+         use_display_control,
++        held_layout,
+         audio_backend,
+         audio_input_listener,
+         camera_channels,
+@@ -2661,7 +2675,8 @@ async fn connect(
+         dynamic_channels = dynamic_channels.with_dynamic_channel(gfx);
+     }
+     if use_display_control {
+-        dynamic_channels = dynamic_channels.with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new())));
++        dynamic_channels =
++            dynamic_channels.with_dynamic_channel(DisplayControlClient::new(held_layout.on_capabilities()));
+     }
+     if let Some((enumeration, device)) = camera_channels {
+         dynamic_channels = dynamic_channels.with_dynamic_channel(enumeration).with_listener(device);
