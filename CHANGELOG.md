@@ -3,6 +3,7 @@
 ## 0.7.1 (unreleased)
 
 **Fixed**
+- Update the optional FreeRDP client and WinPR to 3.35.1. The WebAssembly build includes fixes for clipboard filtering, cached drawing orders and graphics decoding. IronRDP remains the default.
 - Update the FreeRDP WebSocket transport dependency from `ws` 8.23.0 to 8.23.4, which fixes several denial-of-service faults through crafted frames and compressed data.
 - IronRDP: with Sharpness at Retina, a Windows desktop is asked for its scale as it connects, not only once its size changes. Contributed by @wbbo ([#188](https://github.com/meanaverage/tabby-rdp/pull/188)).
 - IronRDP: with Sharpness at Retina, the remote desktop's pointer is drawn at its intended size, on every screen the window is moved to. Contributed by @wbbo ([#189](https://github.com/meanaverage/tabby-rdp/pull/189)).
