@@ -8,6 +8,7 @@
 - IronRDP: with Sharpness at Retina, the remote desktop's pointer is drawn at its intended size, on every screen the window is moved to. Contributed by @wbbo ([#189](https://github.com/meanaverage/tabby-rdp/pull/189)).
 - Update the IronRDP sources to web component 0.12.1 and RDP backend 0.9.0. Supply credentials through the new callback and retain automatic sign-in when xrdp selects TLS.
 - Send physical display dimensions with the initial Windows Retina scale so a reconnected desktop can use the requested scale.
+- Preserve the display’s physical dimensions when resizing the desktop.
 - Apply the first desktop resize even when the server is still opening the display channel.
 - Draw Retina pointers at their measured size, including those exactly 32 pixels across.
 - Keep graphics moving when an AVC444 frame contains an empty view ([#176](https://github.com/meanaverage/tabby-rdp/pull/176)).

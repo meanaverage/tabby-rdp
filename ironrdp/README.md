@@ -89,6 +89,7 @@ for measurements, checks and remaining live tests.
 | 83 | Added | Skip empty AVC views and preserve the release’s unavailable frame queue depth. Only submitted views need decoder callbacks. |
 | 84 | Added | Carry the cropped side in the PNG data URL. Use its ratio to the fitted side for cursor density and retain the estimate for older bundles. |
 | 85 | Added | Replace pending resizes until the server sends Display Control capabilities, then send the latest layout once. |
+| 86 | Added | Pass optional millimetre dimensions and scale through both JavaScript wrappers to the session. |
 
 The RDP backend now asks for credentials through `credentialsCallback` and ignores the old account fields.
 The plugin supplies the username, password and domain through that callback when available. Older bundles use the configuration fields.
