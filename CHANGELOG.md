@@ -1,5 +1,7 @@
 # Changelog
 
+## 0.7.1 (unreleased)
+
 ## 0.7.0
 
 - Update the FreeRDP WebSocket transport dependency from `ws` 8.22.1 to 8.23.0. The update fixes a denial of service in which automatic Pong responses could exhaust process memory. [CVE-2026-140009](https://github.com/advisories/GHSA-37g9-w4hg-h9qr)
