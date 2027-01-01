@@ -499,7 +499,8 @@ test('a connection fits the remote\'s cursor to the desktop\'s scale, again as t
     const { onConnectionEnd, endConnection } = DesktopSession.prototype
     Object.assign(s, { connectionDisposers: [], onConnectionEnd, endConnection: () => endConnection.call(s, false) })
     const running = svc.run(pane, target, s.spec, s, rdp, endpoint)
-    await connected
+    // (a connection that ends before it started says why, rather than being waited for)
+    await Promise.race([connected, running.then((outcome: any) => assert.fail(outcome?.error ?? 'the connection ended before it started'))])
     const png = (width: number, height: number) => {
         const header = Buffer.alloc(24)
         header.write('\x89PNG\r\n\x1a\n', 0, 'latin1')
@@ -537,20 +538,21 @@ test('a connection fits the remote\'s cursor to the desktop\'s scale, again as t
     changed(); changed()
     assert.deepEqual(scales, [3])
     laidOut(1920)
-    assert.equal(canvas.style.cursor, `image-set(url("${capped}") 0.8658x) 3 7, default`)
+    assert.equal(canvas.style.cursor, `image-set(url("${capped}") 0.8658x) 3 7, url("${capped}") 3 6, default`)
     svc.config.store.remoteDesktop.zoom = 'fit'
     changed()
     assert.deepEqual(scales, [3, 1])
     laidOut(1280)
     s.ui.setScale = setScale
-    // Each keeps its share of the picture at every size it is shown at, larger than the remote's own as well.
-    const shares: [number, string, string][] = [[1920, '', '0.8658x) 3 7'], [640, '3x) 1 2', '2.5974x) 1 2'], [2560, '0.75x) 4 8', '0.6494x) 5 9'], [1856, '1.0345x) 3 6', '0.8957x) 3 7'], [1280, '1.5x) 2 4', '1.2987x) 2 5']]
+    // Each keeps its share of the picture at every size it is shown at, larger than the remote's own as well. One over 32
+    // pixels has the remote's own after it, for where the browser draws none that large.
+    const shares: [number, string, string][] = [[1920, '', '0.8658x) 3 7, own'], [640, '3x) 1 2', '2.5974x) 1 2'], [2560, '0.75x) 4 8, own', '0.6494x) 5 9, own'], [1856, '1.0345x) 3 6', '0.8957x) 3 7, own'], [1280, '1.5x) 2 4', '1.2987x) 2 5']]
     for (const [width, whole, cut] of shares) {
         for (const [bitmap, fitted] of [[data, whole], [capped, cut]]) {
             canvas.style.cursor = `url(${bitmap}) 3 6, default`
             told()
             laidOut(width)
-            assert.equal(canvas.style.cursor, fitted ? `image-set(url("${bitmap}") ${fitted}, default` : sent, `a picture ${width} wide`)
+            assert.equal(canvas.style.cursor, fitted ? `image-set(url("${bitmap}") ${fitted.replace('own', `url("${bitmap}") 3 6`)}, default` : sent, `a picture ${width} wide`)
         }
     }
     canvas.style.cursor = sent

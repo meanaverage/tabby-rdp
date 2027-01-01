@@ -75,7 +75,10 @@ export function fitCursorStyle (style: string, { remoteScale, pictureScale = rem
     if (rounded === 1) { return style }
     const x = Math.max(0, Math.round(Number(hotX) / rounded))
     const y = Math.max(0, Math.round(Number(hotY) / rounded))
-    return `image-set(url("${data}") ${rounded}x) ${x} ${y}${fallback}`
+    const fitted = `image-set(url("${data}") ${rounded}x) ${x} ${y}`
+    // A browser draws no cursor larger than 128 pixels, and none larger than 32 that would reach past the page's edge: it
+    // takes the next one then, which is the remote's own as IronRDP gave it, not the computer's arrow.
+    return Math.max(size.width, size.height) / rounded > MAX_CURSOR_SIZE ? `${fitted}, url("${data}") ${hotX} ${hotY}${fallback}` : fitted + fallback
 }
 
 /** Whether this browser accepts `image-set()` in `cursor`. */
