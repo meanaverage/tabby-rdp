@@ -116,3 +116,45 @@ test('a shortcut switching tabs between capture and routing does not reach the p
     assert.equal(event.prevented, true)
     assert.deepEqual(mirrored, [])
 })
+
+test('files copied here are offered for each way to paste: ⌘V and Ctrl+V with Mac-style shortcuts, Ctrl+V without', async t => {
+    const page = installDocument(); t.after(page.restore)
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform')!
+    t.after(() => { Object.defineProperty(process, 'platform', platform) })
+    const current = pane('rdp'), app = { activeTab: current }
+    let macShortcuts = true, files = true, offers = 0, all = false, toAll = 0
+    const desktop = { isVisible: () => true, isViewOnly: () => false, settings: () => ({ macShortcuts }), isBroadcast: () => all,
+        pasteClipboardFiles: () => { offers++; return files }, pasteReady: async () => true, pasteToAll: () => { toAll++ }, broadcastKey: () => { } }
+    const keyboard = new DesktopKeyboard(app, {}, desktop, {})
+    const sent: string[][] = []
+    keyboard.send = (_pane: unknown, combination: { codes: string[] }) => { sent.push(combination.codes) }
+    // What IronRDP would get of the key itself, in place of the paste.
+    const passed: string[] = []
+    keyboard.forward = (event: { code: string }) => { passed.push(event.code) }
+    current.desktop.focus()
+    const press = async (os: string, mac: boolean, held: Record<string, boolean>) => {
+        Object.defineProperty(process, 'platform', { ...platform, value: os })
+        macShortcuts = mac; offers = 0; toAll = 0; sent.length = 0; passed.length = 0
+        const event = Object.assign(key('keydown', 'KeyV'), { key: 'v', shiftKey: false, altKey: false, ctrlKey: false, metaKey: false, repeat: false, ...held })
+        keyboard.routeFor(current, event)
+        await new Promise(resolve => setTimeout(resolve))
+        return { offers, sent: sent.map(codes => codes.join('+')), stopped: !!event.stopped }
+    }
+    const pasted = { offers: 1, sent: ['ControlLeft+KeyV'], stopped: true }
+    assert.deepEqual(await press('darwin', true, { metaKey: true }), pasted, '⌘V')
+    assert.deepEqual(await press('darwin', true, { ctrlKey: true }), pasted, 'Ctrl+V with Mac-style shortcuts')
+    assert.deepEqual(await press('darwin', false, { ctrlKey: true }), pasted, 'Ctrl+V without them')
+    assert.deepEqual(await press('linux', true, { ctrlKey: true }), pasted, 'Ctrl+V elsewhere')
+    // Other keys with V are not a paste.
+    const others: Record<string, boolean>[] = [{ ctrlKey: true, metaKey: true }, { ctrlKey: true, shiftKey: true }, { ctrlKey: true, altKey: true }, {}]
+    for (const held of others) {
+        assert.equal((await press('darwin', true, held)).offers, 0, JSON.stringify(held))
+    }
+    // With no files copied, Ctrl+V goes to the remote as it was typed.
+    files = false
+    assert.deepEqual(await press('darwin', true, { ctrlKey: true }), { offers: 1, sent: [], stopped: false })
+    // Typing into all desktops: what is copied here goes to all of them first.
+    all = true
+    await press('darwin', true, { ctrlKey: true })
+    assert.deepEqual([toAll, offers], [1, 0])
+})
