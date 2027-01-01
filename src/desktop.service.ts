@@ -365,6 +365,8 @@ export class DesktopSession {
     ui: any = null
     /** Adjusts IronRDP's CSS cursors to the remote scale and local pixel density while this connection lasts. */
     remoteCursor: RemoteCursorHandle | null = null
+    /** IronRDP's ScreenScale the picture was last given (see RemoteDesktopService.applyZoom). */
+    zoom: 1 | 3 = 1
     /** The connection's log (Copy log): its first lines and its latest, however many the remote brings about. */
     readonly log = new SessionLog()
     /** The log file written for a bug report, while the diagnostic log setting is on (see diagnosticLog.ts). */
@@ -887,10 +889,11 @@ export class RemoteDesktopService {
     ) {
         // The settings also change without updateSettings: saved in another Tabby window, in Settings › Config file, or
         // by config sync. Open desktops narrow their clipboard then too, as they do from here (see applyClipboard), and
-        // the microphone turned off stops at once there as well.
+        // the microphone turned off stops at once there as well. A picture shown at another size is shown so there too.
         config.changed$.subscribe(() => this.sessions.forEach(session => {
             this.applyClipboard(session)
             this.applyMicrophone(session)
+            if (session.ui && session.zoom !== this.screenScale()) { this.applyZoom(session) }
         }))
         config.changed$.subscribe(() => this.noteDesk())
         // What older versions saved, brought up to date once the config is there, and whenever it changes: config sync
@@ -2848,13 +2851,14 @@ export class RemoteDesktopService {
     }
 
     private applyZoom (session: DesktopSession): void {
-        try { session.ui?.setScale(this.screenScale()) } catch { }
+        session.zoom = this.screenScale()
+        try { session.ui?.setScale(session.zoom) } catch { }
         session.remoteCursor?.refresh()
     }
 
     /** How many of the remote's pixels the picture has to each of the page's: one at actual size, else by its scale. */
     private pictureScale (session: DesktopSession): number {
-        return this.screenScale() === 3 ? 1 : (session.remoteSize?.scale ?? 100) / 100
+        return session.zoom === 3 ? 1 : (session.remoteSize?.scale ?? 100) / 100
     }
 
     /** Shows the desktop's connection-status indicator while the setting is on and the desktop shows, connected. */

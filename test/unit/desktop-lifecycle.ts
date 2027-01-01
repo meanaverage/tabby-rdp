@@ -25,11 +25,11 @@ const rdcleanpath = require('../../dist/rdcleanpath.js')
 const WebSocket = require('ws')
 
 /** The service on a config of its own; what it would do to Tabby's window around a connection is left out. */
-function service () {
+function service (told: (() => void)[] = []) {
     const config = {
         store: { remoteDesktop: { desktops: [], accounts: [], trustedCertificates: [], withoutNla: [] }, profiles: [] },
         save () { },
-        changed$: { subscribe () { } },
+        changed$: { subscribe (f: () => void) { told.push(f) } },
     }
     const notifications = { notice () { }, info () { }, error () { } }
     const zone = { run: (f: () => unknown) => f(), runOutsideAngular: (f: () => unknown) => f() }
@@ -472,7 +472,8 @@ test('a connection fits the remote\'s cursor to the desktop\'s scale, again as t
     }
     ;(globalThis as any).CSSStyleSheet = class { replaceSync (): void { } }
     ;(globalThis as any).CSS = { supports: () => true }
-    const svc = service()
+    const changes: (() => void)[] = []
+    const svc = service(changes)
     svc.config.store.remoteDesktop.sharpness = 'retina'
     delete svc.applySize
     const canvas: any = { style: { cursor: '' } }
@@ -509,11 +510,24 @@ test('a connection fits the remote\'s cursor to the desktop\'s scale, again as t
     told()
     assert.equal(canvas.style.cursor, `image-set(url("${capped}") 1.2987x) 2 5, default`)
     // At actual size the picture has one of the remote's pixels to each of the page's, and so has the cursor.
+    // (set in another window: the picture and the cursor go together, and a change of something else sets neither again)
+    const scales: number[] = [], setScale = s.ui.setScale
+    s.ui.setScale = (scale: number) => { scales.push(scale) }
+    for (const method of ['applyClipboard', 'applyMicrophone', 'noteDesk', 'migrateConfig']) { svc[method] = () => { } }
+    const changed = () => changes.forEach(f => f())
     Object.assign(svc.config.store.remoteDesktop, { resize: 'off', zoom: 'actual' })
-    svc.applyZoom(s)
+    canvas.style.cursor = `url(${capped}) 3 6, pointer`
+    told()
+    assert.equal(canvas.style.cursor, `image-set(url("${capped}") 1.2987x) 2 5, pointer`, 'as the picture is still shown')
+    canvas.style.cursor = `url(${capped}) 3 6, default`
+    told()
+    changed(); changed()
+    assert.deepEqual(scales, [3])
     assert.equal(canvas.style.cursor, `url(${capped}) 3 6, default`)
     svc.config.store.remoteDesktop.zoom = 'fit'
-    svc.applyZoom(s)
+    changed()
+    assert.deepEqual(scales, [3, 1])
+    s.ui.setScale = setScale
     assert.equal(canvas.style.cursor, `image-set(url("${capped}") 1.2987x) 2 5, default`)
     svc.config.store.remoteDesktop.resize = 'live'
     canvas.style.cursor = sent
