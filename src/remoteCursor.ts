@@ -85,7 +85,7 @@ const defaultDpr = (): number => window.devicePixelRatio || 1
 /**
  * Adjust the cursors IronRDP writes on its canvas in place. The component's own cursor callback sets `canvas.style.cursor`
  * directly; observing the canvas lets this run without changing the vendored component, and it reapplies the current
- * cursor when the remote scale changes. Returns null where the page has no MutationObserver.
+ * cursor when the remote scale or the screen's density changes. Returns null where the page has no MutationObserver.
  */
 export function watchRemoteCursor (
     canvas: HTMLCanvasElement, remoteScale: () => number, dpr: () => number = defaultDpr,
@@ -101,6 +101,19 @@ export function watchRemoteCursor (
         applied = next
         if (next !== canvas.style.cursor) { canvas.style.cursor = next }
     }
+    // The screen's density changes without a word from the remote: the window moves to another screen, or the page is
+    // zoomed. A desktop whose size follows its pane is resized then, one of a fixed size is not. A media query tells
+    // of leaving one density only, so each change asks for the next.
+    let density: MediaQueryList | null = null
+    const densityChanged = (): void => {
+        watchDensity()
+        apply(raw)
+    }
+    const watchDensity = (): void => {
+        density?.removeEventListener('change', densityChanged)
+        density = typeof matchMedia === 'function' ? matchMedia(`(resolution: ${dpr()}dppx)`) : null
+        density?.addEventListener('change', densityChanged)
+    }
     const observer = new MutationObserver(() => {
         if (!active) { return }
         const current = canvas.style.cursor ?? ''
@@ -108,6 +121,7 @@ export function watchRemoteCursor (
         if (current !== applied) { apply(current) }
     })
     observer.observe(canvas, { attributes: true, attributeFilter: ['style'] })
+    watchDensity()
     apply(raw)
     return {
         refresh (): void {
@@ -116,6 +130,8 @@ export function watchRemoteCursor (
         dispose (): void {
             active = false
             observer.disconnect()
+            density?.removeEventListener('change', densityChanged)
+            density = null
         },
     }
 }

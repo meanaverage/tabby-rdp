@@ -99,3 +99,45 @@ test('watching the canvas rewrites cursor style changes and follows remote scale
         ;(globalThis as any).MutationObserver = original
     }
 })
+
+test('a screen of another density fits the cursor again, each time, until the connection ends', () => {
+    const originals = { MutationObserver: (globalThis as any).MutationObserver, matchMedia: (globalThis as any).matchMedia }
+    const queries: { media: string, listeners: Set<() => void> }[] = []
+    ;(globalThis as any).MutationObserver = class { observe (): void { } disconnect (): void { } }
+    ;(globalThis as any).matchMedia = (media: string) => {
+        const listeners = new Set<() => void>()
+        queries.push({ media, listeners })
+        return { addEventListener: (_: string, f: () => void) => listeners.add(f), removeEventListener: (_: string, f: () => void) => listeners.delete(f) }
+    }
+    const listening = () => queries.filter(({ listeners }) => listeners.size).map(({ media }) => media)
+    /** What the page does as its density leaves `dpr`. */
+    const leave = (dpr: number) => queries.filter(({ media }) => media === `(resolution: ${dpr}dppx)`).forEach(({ listeners }) => [...listeners].forEach(f => f()))
+    try {
+        const data = png(17, 30), raw = `url(${data}) 4 6, default`
+        const canvas: any = { style: { cursor: raw } }
+        let dpr = 2
+        const handle = watchRemoteCursor(canvas, () => 2, () => dpr, true)
+        assert.ok(handle)
+        assert.equal(canvas.style.cursor, `image-set(url("${data}") 2x) 2 3, default`)
+        // To a screen of 100%, and on to one of 150%: the remote's pixels keep their share of the picture.
+        dpr = 1
+        leave(2)
+        assert.equal(canvas.style.cursor, `image-set(url("${data}") 2x) 2 3, default`)
+        assert.deepEqual(listening(), ['(resolution: 1dppx)'])
+        const capped = png(21, 32), cappedRaw = `url(${capped}) 3 3, default`
+        canvas.style.cursor = cappedRaw
+        handle.dispose()
+        assert.deepEqual(listening(), [], 'nothing listens after the connection')
+        const second = watchRemoteCursor(canvas, () => 2, () => dpr, true)
+        assert.ok(second)
+        const atOne = canvas.style.cursor
+        dpr = 2
+        leave(1)
+        assert.notEqual(canvas.style.cursor, atOne, 'a capped cursor is fitted to the new density')
+        assert.deepEqual(listening(), ['(resolution: 2dppx)'])
+        second.dispose()
+        assert.deepEqual(listening(), [])
+    } finally {
+        Object.assign(globalThis, originals)
+    }
+})

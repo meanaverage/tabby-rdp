@@ -48,10 +48,10 @@ function service () {
  * IronRDP as run() uses it, and the component it puts in the layer. The component's connect() does `connect`, with
  * the configuration it was built with; the connection's run() does `run`. Decoders made are kept.
  */
-function ironrdp (connect: (config: string[]) => Promise<any>) {
+function ironrdp (connect: (config: string[]) => Promise<any>, shadowRoot?: object) {
     const decoders: any[] = []
     let ready: (event: unknown) => void = () => { }
-    const element = { setAttribute () { }, addEventListener: (_: string, handler: (event: unknown) => void) => { ready = handler } }
+    const element = { shadowRoot, setAttribute () { }, addEventListener: (_: string, handler: (event: unknown) => void) => { ready = handler } }
     ;(globalThis as any).document = { createElement: () => element }
     const ui = {
         enableFileTransfer (provider: any) {
@@ -61,6 +61,7 @@ function ironrdp (connect: (config: string[]) => Promise<any>) {
         setEnableClipboard () { },
         async setClipboardPaused () { },
         setVisibility () { },
+        resize () { },
         configBuilder () {
             const config: string[] = []
             const builder: any = new Proxy({}, {
@@ -410,7 +411,8 @@ test('a Windows Retina connection asks for its scale at connect; Standard, GNOME
         s.spec = { ...s.spec, kind, ...(hyperv ? { hyperv: 'vm1' } : {}) }
         s.initialSize = { width: 2560, height: 1600, scale }
         const ep = hyperv === 'basic' ? { ...endpoint, hyperv: 'basic' } : endpoint
-        await svc.run(pane, target, s.spec, s, rdp, ep)
+        const outcome = await svc.run(pane, target, s.spec, s, rdp, ep)
+        assert.equal(outcome.connected, true, outcome.error)
         return config
     }
     const retina = await runWith('windows', 150)
@@ -419,6 +421,91 @@ test('a Windows Retina connection asks for its scale at connect; Standard, GNOME
         const config = await runWith(kind, scale, hyperv)
         assert.ok(!config.some(line => line.startsWith('withExtension:desktopScaleFactor')), `${why} should not set the initial scale: ${config.join('\n')}`)
     }
+})
+
+/** The page's density, for a test. */
+function screenOf (t: any, devicePixelRatio: number): void {
+    const before = Object.getOwnPropertyDescriptor(globalThis, 'window')
+    Object.defineProperty(globalThis, 'window', { configurable: true, writable: true, value: { ...(globalThis as any).window, devicePixelRatio } })
+    t.after(() => { if (before) { Object.defineProperty(globalThis, 'window', before) } else { delete (globalThis as any).window } })
+}
+
+test('the first connection of a Windows desktop takes its size and its scale from the pane and the screen', async t => {
+    screenOf(t, 1.5)
+    const connectWith = async (sharpness: string, without?: string) => {
+        const svc = service()
+        svc.config.store.remoteDesktop.sharpness = sharpness
+        let config: string[] = []
+        const { rdp, ready } = ironrdp(async (built: string[]) => {
+            config = built
+            return { run: async () => ({ reason: () => 'ended' }) }
+        })
+        rdp.h264Supported = async () => false
+        if (without) { delete (rdp as any)[without] }
+        const pane = {}
+        const s = session(svc, pane, ready)
+        const outcome = await svc.run(pane, target, s.spec, s, rdp, endpoint)
+        assert.equal(outcome.connected, true, outcome.error)
+        return config
+    }
+    const retina = await connectWith('retina')
+    assert.ok(retina.includes('withDesktopSize:{"width":1920,"height":1200}'), retina.join('\n'))
+    assert.ok(retina.includes('withExtension:desktopScaleFactor 150'), retina.join('\n'))
+    const standard = await connectWith('standard')
+    assert.ok(standard.includes('withDesktopSize:{"width":1280,"height":800}'), standard.join('\n'))
+    assert.ok(!standard.some(line => line.startsWith('withExtension:desktopScaleFactor')), standard.join('\n'))
+    // A build of IronRDP without the extension connects as before.
+    const older = await connectWith('retina', 'desktopScaleFactor')
+    assert.ok(older.includes('withDesktopSize:{"width":1920,"height":1200}'), older.join('\n'))
+    assert.ok(!older.some(line => line.startsWith('withExtension:desktopScaleFactor')), older.join('\n'))
+})
+
+test('a connection fits the remote\'s cursor to the screen, again as the desktop\'s scale changes, and leaves it alone once it ended', async t => {
+    screenOf(t, 1.5)
+    const observers = new Set<() => void>()
+    const replaced = { MutationObserver: (globalThis as any).MutationObserver, CSSStyleSheet: (globalThis as any).CSSStyleSheet, CSS: (globalThis as any).CSS }
+    t.after(() => Object.assign(globalThis, replaced))
+    ;(globalThis as any).MutationObserver = class {
+        constructor (private told: () => void) { }
+        observe (): void { observers.add(this.told) }
+        disconnect (): void { observers.delete(this.told) }
+    }
+    ;(globalThis as any).CSSStyleSheet = class { replaceSync (): void { } }
+    ;(globalThis as any).CSS = { supports: () => true }
+    const svc = service()
+    svc.config.store.remoteDesktop.sharpness = 'retina'
+    delete svc.applySize
+    const canvas: any = { style: { cursor: '' } }
+    let started!: () => void, finish!: (end: unknown) => void
+    const connected = new Promise<void>(resolve => { started = resolve })
+    const { rdp, ready } = ironrdp(async () => ({ run: () => { started(); return new Promise(resolve => { finish = resolve }) } }),
+        { adoptedStyleSheets: [], querySelector: () => canvas })
+    rdp.h264Supported = async () => false
+    const pane = {}
+    const s = session(svc, pane, ready)
+    const ends: (() => void)[] = []
+    s.onConnectionEnd = (f: () => void) => { ends.push(f) }
+    const running = svc.run(pane, target, s.spec, s, rdp, endpoint)
+    await connected
+    const header = Buffer.alloc(24)
+    header.write('\x89PNG\r\n\x1a\n', 0, 'latin1')
+    header.writeUInt32BE(13, 8)
+    header.write('IHDR', 12, 'latin1')
+    header.writeUInt32BE(17, 16)
+    header.writeUInt32BE(30, 20)
+    const data = 'data:image/png;base64,' + header.toString('base64'), sent = `url(${data}) 3 6, default`
+    const told = () => observers.forEach(f => f())
+    canvas.style.cursor = sent
+    told()
+    assert.equal(canvas.style.cursor, `image-set(url("${data}") 1.5x) 2 4, default`)
+    // Sharpness set to Standard while connected: the cursor is the remote's own again.
+    svc.applySize(s, { width: 1280, height: 800, scale: 100 })
+    assert.equal(canvas.style.cursor, sent)
+    for (const end of ends) { end() }
+    assert.equal(observers.size, 0, 'the canvas of a connection that ended is not watched')
+    assert.equal(s.remoteCursor, null)
+    finish({ reason: () => 'ended' })
+    await running
 })
 
 test('a sign-in that completes after its desktop was edited or removed doesn\'t save its password again', async t => {
