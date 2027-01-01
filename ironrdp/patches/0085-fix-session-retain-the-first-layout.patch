@@ -1,0 +1,199 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: meanaverage <18336095+meanaverage@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 08:21:39 -0800
+Subject: [PATCH] fix(session): retain the latest web resize until display
+ control is ready
+
+Keep a single pending layout for TCP sessions that opt in. Check it after processing slow-path messages and consume it when it can be encoded.
+---
+ crates/ironrdp-session/src/active_stage.rs | 115 +++++++++++++++++++--
+ crates/ironrdp-web/src/session.rs          |   4 +-
+ 2 files changed, 109 insertions(+), 10 deletions(-)
+
+diff --git a/crates/ironrdp-session/src/active_stage.rs b/crates/ironrdp-session/src/active_stage.rs
+index 7ca44218..367dddfc 100644
+--- a/crates/ironrdp-session/src/active_stage.rs
++++ b/crates/ironrdp-session/src/active_stage.rs
+@@ -46,7 +46,15 @@ fn to_bulk_compression_type(compression_type: CompressionType) -> BulkCompressio
+     }
+ }
+ 
++struct PendingResize {
++    width: u32,
++    height: u32,
++    scale_factor: Option<u32>,
++    physical_dims: Option<(u32, u32)>,
++}
++
+ pub struct ActiveStage {
++    pending_resize: Option<PendingResize>,
+     x224_processor: x224::Processor,
+     fast_path_processor: fast_path::Processor,
+     /// Shared server-to-client compression history across all output transports.
+@@ -106,6 +114,7 @@ impl ActiveStageBuilder {
+         .build();
+ 
+         ActiveStage {
++            pending_resize: None,
+             x224_processor,
+             fast_path_processor,
+             bulk_decompressor: new_bulk_decompressor(compression_type),
+@@ -301,6 +310,10 @@ impl ActiveStage {
+                     stage_outputs.push(ActiveStageOutput::WindowSurfaceUpdates(window_updates));
+                 }
+ 
++                // Display Control capabilities arrive over DRDYNVC on the slow path.
++                if let Some(frame) = self.flush_resize() {
++                    stage_outputs.push(ActiveStageOutput::ResponseFrame(frame?));
++                }
+                 (stage_outputs, processor_updates)
+             }
+         };
+@@ -852,6 +865,36 @@ impl ActiveStage {
+         None
+     }
+ 
++    /// Send a TCP resize now or retain only the latest layout until Display Control is ready.
++    pub fn queue_resize(
++        &mut self,
++        width: u32,
++        height: u32,
++        scale_factor: Option<u32>,
++        physical_dims: Option<(u32, u32)>,
++    ) -> Option<SessionResult<Vec<u8>>> {
++        self.pending_resize = Some(PendingResize {
++            width,
++            height,
++            scale_factor,
++            physical_dims,
++        });
++        self.flush_resize()
++    }
++
++    fn flush_resize(&mut self) -> Option<SessionResult<Vec<u8>>> {
++        let pending = self.pending_resize.as_ref()?;
++        if self.display_control_ready() != Some(true) {
++            return None;
++        }
++        self.encode_resize(
++            pending.width,
++            pending.height,
++            pending.scale_factor,
++            pending.physical_dims,
++        )
++    }
++
+     /// Fully encodes a resize request for sending over the Display Control Virtual Channel.
+     ///
+     /// If the Display Control Virtual Channel is not available, not yet connected, or has not
+@@ -875,6 +918,7 @@ impl ActiveStage {
+         scale_factor: Option<u32>,
+         physical_dims: Option<(u32, u32)>,
+     ) -> Option<SessionResult<Vec<u8>>> {
++        self.pending_resize = None;
+         let prepared = self.prepare_resize(width, height, scale_factor, physical_dims)?;
+         Some(prepared.and_then(|batch| self.encode_dvc_batch_over_tcp(batch)))
+     }
+@@ -1990,7 +2034,70 @@ mod tests {
+         assert!(stage.reliable_udp_dvc_tunnel_in_use());
+     }
+ 
++    fn receive_display_caps(stage: &mut ActiveStage) {
++        let display_caps = DisplayControlPdu::Caps(DisplayControlCapabilities::new(1, 3840, 2400).unwrap());
++        process_drdynvc_pdu(
++            stage.get_svc_processor_mut::<DrdynvcClient>().unwrap(),
++            DrdynvcServerPdu::Data(DrdynvcDataPdu::Data(DataPdu::new(
++                1,
++                encode_vec(&display_caps).unwrap(),
++            ))),
++        );
++    }
++
++    #[test]
++    fn resize_before_caps_is_sent_once() {
++        let mut stage = active_stage_before_display_caps();
++        assert!(stage.queue_resize(1024, 768, None, None).is_none());
++        assert!(stage.flush_resize().is_none());
++        receive_display_caps(&mut stage);
++        let expected = active_stage_with_ready_dvcs()
++            .encode_resize(1024, 768, None, None)
++            .unwrap()
++            .unwrap();
++        assert_eq!(stage.flush_resize().unwrap().unwrap(), expected);
++        assert!(stage.flush_resize().is_none());
++    }
++
++    #[test]
++    fn only_the_latest_layout_survives_until_caps() {
++        let mut stage = active_stage_before_display_caps();
++        assert!(stage.queue_resize(1024, 768, None, None).is_none());
++        assert!(stage.queue_resize(1600, 900, Some(150), Some((282, 159))).is_none());
++        receive_display_caps(&mut stage);
++        let expected = active_stage_with_ready_dvcs()
++            .encode_resize(1600, 900, Some(150), Some((282, 159)))
++            .unwrap()
++            .unwrap();
++        assert_eq!(stage.flush_resize().unwrap().unwrap(), expected);
++        assert!(stage.flush_resize().is_none());
++    }
++
++    #[test]
++    fn ready_resize_supersedes_any_unflushed_layout() {
++        let mut stage = active_stage_before_display_caps();
++        assert!(stage.queue_resize(1024, 768, None, None).is_none());
++        receive_display_caps(&mut stage);
++        let expected = active_stage_with_ready_dvcs()
++            .encode_resize(1600, 900, None, None)
++            .unwrap()
++            .unwrap();
++        assert_eq!(stage.queue_resize(1600, 900, None, None).unwrap().unwrap(), expected);
++        assert!(stage.flush_resize().is_none());
++    }
++
++    #[test]
++    fn capabilities_alone_do_not_request_a_layout() {
++        assert!(active_stage_with_ready_dvcs().flush_resize().is_none());
++    }
++
+     fn active_stage_with_ready_dvcs() -> ActiveStage {
++        let mut stage = active_stage_before_display_caps();
++        receive_display_caps(&mut stage);
++        stage
++    }
++
++    fn active_stage_before_display_caps() -> ActiveStage {
+         let mut drdynvc = DrdynvcClient::new()
+             .with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new())))
+             .with_dynamic_channel(RdpeiClient::default());
+@@ -2007,14 +2114,6 @@ mod tests {
+             DrdynvcServerPdu::Create(CreateRequestPdu::new(2, ironrdp_rdpei::CHANNEL_NAME.to_owned())),
+         );
+ 
+-        let display_caps = DisplayControlPdu::Caps(DisplayControlCapabilities::new(1, 3840, 2400).unwrap());
+-        process_drdynvc_pdu(
+-            &mut drdynvc,
+-            DrdynvcServerPdu::Data(DrdynvcDataPdu::Data(DataPdu::new(
+-                1,
+-                encode_vec(&display_caps).unwrap(),
+-            ))),
+-        );
+         process_drdynvc_pdu(
+             &mut drdynvc,
+             DrdynvcServerPdu::Data(DrdynvcDataPdu::Data(DataPdu::new(
+diff --git a/crates/ironrdp-web/src/session.rs b/crates/ironrdp-web/src/session.rs
+index 4fe7f637..2cdab2be 100644
+--- a/crates/ironrdp-web/src/session.rs
++++ b/crates/ironrdp-web/src/session.rs
+@@ -1447,10 +1447,10 @@ impl iron_remote_desktop::Session for Session {
+                             if width == 0 || height == 0 {
+                                 warn!("Resize event ignored: width or height is zero");
+                                 Vec::new()
+-                            } else if let Some(response_frame) = active_stage.encode_resize(width, height, scale_factor, physical_size) {
++                            } else if let Some(response_frame) = active_stage.queue_resize(width, height, scale_factor, physical_size) {
+                                 vec![ActiveStageOutput::ResponseFrame(response_frame?)]
+                             } else {
+-                                debug!("Resize event ignored");
++                                debug!("Waiting for Display Control capabilities");
+                                 Vec::new()
+                             }
+                         },
