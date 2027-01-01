@@ -74,7 +74,7 @@ test('watching the canvas rewrites cursor style changes and follows remote scale
     try {
         const canvas: any = { style: { cursor: '' } }
         let scale = 1.5
-        const handle = watchRemoteCursor(canvas, () => scale, true)
+        const handle = watchRemoteCursor(canvas, () => ({ remoteScale: scale }), true)
         assert.ok(handle)
         const data = png(21, 32)
         const raw = `url(${data}) 3 3, default`

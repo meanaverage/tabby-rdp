@@ -463,7 +463,8 @@ test('the first connection of a Windows desktop takes its size and its scale fro
 test('a connection fits the remote\'s cursor to the desktop\'s scale, again as the desktop\'s scale changes, and leaves it alone once it ended', async t => {
     screenOf(t, 1.5)
     const observers = new Set<() => void>()
-    const replaced = { MutationObserver: (globalThis as any).MutationObserver, CSSStyleSheet: (globalThis as any).CSSStyleSheet, CSS: (globalThis as any).CSS }
+    const sizes = new Set<() => void>()
+    const replaced = { ResizeObserver: (globalThis as any).ResizeObserver, MutationObserver: (globalThis as any).MutationObserver, CSSStyleSheet: (globalThis as any).CSSStyleSheet, CSS: (globalThis as any).CSS }
     t.after(() => Object.assign(globalThis, replaced))
     ;(globalThis as any).MutationObserver = class {
         constructor (private told: () => void) { }
@@ -472,6 +473,11 @@ test('a connection fits the remote\'s cursor to the desktop\'s scale, again as t
             observers.add(this.told)
         }
         disconnect (): void { observers.delete(this.told) }
+    }
+    ;(globalThis as any).ResizeObserver = class {
+        constructor (private told: () => void) { }
+        observe (element: unknown): void { assert.equal(element, canvas); sizes.add(this.told) }
+        disconnect (): void { sizes.delete(this.told) }
     }
     ;(globalThis as any).CSSStyleSheet = class { replaceSync (): void { } }
     ;(globalThis as any).CSS = { supports: () => true }
@@ -517,7 +523,9 @@ test('a connection fits the remote\'s cursor to the desktop\'s scale, again as t
     // At actual size the picture has one of the remote's pixels to each of the page's, and so has the cursor.
     // (set in another window: the picture and the cursor go together, and a change of something else sets neither again)
     const scales: number[] = [], setScale = s.ui.setScale
-    s.ui.setScale = (scale: number) => { scales.push(scale); shown = scale === 3 ? 1920 : 1280 }
+    // (the component lays the picture out some time after it was asked to, on an element around the canvas)
+    const laidOut = (width: number) => { shown = width; sizes.forEach(f => f()) }
+    s.ui.setScale = (scale: number) => { scales.push(scale) }
     for (const method of ['applyClipboard', 'applyMicrophone', 'noteDesk', 'migrateConfig']) { svc[method] = () => { } }
     const changed = () => changes.forEach(f => f())
     Object.assign(svc.config.store.remoteDesktop, { resize: 'off', zoom: 'actual' })
@@ -528,20 +536,24 @@ test('a connection fits the remote\'s cursor to the desktop\'s scale, again as t
     told()
     changed(); changed()
     assert.deepEqual(scales, [3])
-    assert.equal(canvas.style.cursor, `url(${capped}) 3 6, default`)
+    laidOut(1920)
+    assert.equal(canvas.style.cursor, `image-set(url("${capped}") 0.8658x) 3 7, default`)
     svc.config.store.remoteDesktop.zoom = 'fit'
     changed()
     assert.deepEqual(scales, [3, 1])
+    laidOut(1280)
     s.ui.setScale = setScale
-    // A picture that fits at actual size has the same cursor; one in a smaller pane has a smaller one. The component
-    // sets the size in the canvas's style, and nothing else tells of it.
-    const sizes: [number, string][] = [[1920, sent], [640, `image-set(url("${data}") 3x) 1 2, default`], [1280, `image-set(url("${data}") 1.5x) 2 4, default`]]
-    canvas.style.cursor = sent
-    for (const [width, cursor] of sizes) {
-        shown = width
-        told()
-        assert.equal(canvas.style.cursor, cursor, `a picture ${width} wide`)
+    // Each keeps its share of the picture at every size it is shown at, larger than the remote's own as well.
+    const shares: [number, string, string][] = [[1920, '', '0.8658x) 3 7'], [640, '3x) 1 2', '2.5974x) 1 2'], [2560, '0.75x) 4 8', '0.6494x) 5 9'], [1856, '1.0345x) 3 6', '0.8957x) 3 7'], [1280, '1.5x) 2 4', '1.2987x) 2 5']]
+    for (const [width, whole, cut] of shares) {
+        for (const [bitmap, fitted] of [[data, whole], [capped, cut]]) {
+            canvas.style.cursor = `url(${bitmap}) 3 6, default`
+            told()
+            laidOut(width)
+            assert.equal(canvas.style.cursor, fitted ? `image-set(url("${bitmap}") ${fitted}, default` : sent, `a picture ${width} wide`)
+        }
     }
+    canvas.style.cursor = sent
     // (the desktop's own resolution changed, in a picture of the same width)
     canvas.width = 2560
     told()
@@ -564,7 +576,7 @@ test('a connection fits the remote\'s cursor to the desktop\'s scale, again as t
     assert.equal(observers.size, 1)
     finish({ reason: () => 'ended' })
     await running
-    assert.equal(observers.size, 0, 'the canvas of a connection that ended is not watched')
+    assert.equal(observers.size + sizes.size, 0, 'the canvas of a connection that ended is not watched')
     assert.equal(s.remoteCursor, null)
 })
 
