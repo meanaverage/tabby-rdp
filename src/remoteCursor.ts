@@ -1,20 +1,13 @@
 /**
- * IronRDP fits remote cursors to a browser CSS cursor: it crops the transparent margin and scales the visible bitmap
- * down to 32 pixels, then sets `cursor: url(data:image/png;base64,...) x y`. The browser treats that bitmap as 1x and
- * multiplies it by `devicePixelRatio`. With Retina (remote scale > 100%), the remote bitmap is already scaled to the
- * remote DPI, so a 48x48 Windows pointer arrives at 32px and the browser displays it at 48 physical pixels or more:
- * the visible arrow fills the whole 32px box instead of its original ~35px at 150%, which makes it look oversized.
- *
- * Declare the bitmap's density through `image-set()` instead: the browser then draws it at the intended physical size
- * rather than scaling it a second time. When IronRDP has cropped and capped the bitmap, the original visible size is
- * already lost; capped pointers are brought back to about it by the usual Windows cursor margins (measured at 150%:
- * visible arrow 23x35 in a 48x48 bitmap; I-beam 18x38). Uncapped bitmaps keep their exact size.
+ * IronRDP crops transparent margins and fits the bitmap to 32 pixels. Its PNG data URL
+ * carries the longest side before fitting so the cursor can follow the desktop zoom.
+ * Older clients omit that parameter and need an estimate at the cap.
  */
 
 /** Remote cursor style as IronRDP's component sets it. */
-const URL_CURSOR = /^url\((?:(["']?)(data:image\/png;base64,[^"')\s]+)\1)\)\s+(-?\d+)\s+(-?\d+)(\s*,\s*.+)?$/
+const URL_CURSOR = /^url\((?:(["']?)(data:image\/png(?:;rdp-side=(\d+))?;base64,[^"')\s]+)\1)\)\s+(-?\d+)\s+(-?\d+)(\s*,\s*.+)?$/
 
-/** IronRDP's `MAX_CURSOR_SIZE`: a pointer bitmap with this longest side was scaled down by it. */
+/** IronRDP's `MAX_CURSOR_SIZE`: the longest side allowed after fitting. */
 const MAX_CURSOR_SIZE = 32
 
 /**
@@ -63,14 +56,15 @@ export function fitCursorStyle (style: string, { remoteScale, pictureScale = rem
     if (!imageSet || !(remoteScale > 1.05) || !(pictureScale > 0) || !Number.isFinite(pictureScale)) { return style }
     const match = URL_CURSOR.exec(style)
     if (!match) { return style }
-    const [, , data, hotX, hotY, fallback = ', default'] = match
+    const [, , data, side, hotX, hotY, fallback = ', default'] = match
     const size = pngSize(data)
     if (!size) { return style }
-    const capped = Math.max(size.width, size.height) === MAX_CURSOR_SIZE
-    // Uncapped bitmaps have the remote display's pixels. Capped ones had CAPPED_VISIBLE_RATIO * 32 at 100%, and as many
-    // times that as the session's scale; where that is 32 or less, nothing was scaled down. Either is then drawn as the
-    // picture is, so it keeps its share of it at every size.
-    const density = capped ? pictureScale / Math.max(1, CAPPED_VISIBLE_RATIO * remoteScale) : pictureScale
+    const longest = Math.max(size.width, size.height)
+    const original = Number(side)
+    if (side !== undefined && (original > 65535 || Math.min(original, MAX_CURSOR_SIZE) !== longest)) { return style }
+    const reduction = side !== undefined ? original / longest
+        : longest === MAX_CURSOR_SIZE ? Math.max(1, CAPPED_VISIBLE_RATIO * remoteScale) : 1
+    const density = pictureScale / reduction
     const rounded = Number(density.toFixed(4))
     if (rounded === 1) { return style }
     const x = Math.max(0, Math.round(Number(hotX) / rounded))

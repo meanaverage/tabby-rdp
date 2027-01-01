@@ -1,0 +1,161 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: meanaverage <18336095+meanaverage@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 08:20:30 -0800
+Subject: [PATCH] fix(web): report the cropped cursor size before fitting
+
+Include the original longest side in the PNG data URL so a host can distinguish a 32 pixel cursor from a larger cursor scaled down to 32 pixels.
+---
+ crates/ironrdp-web/src/cursor.rs  | 45 ++++++++++++++++++++++---------
+ crates/ironrdp-web/src/session.rs |  5 ++--
+ 2 files changed, 36 insertions(+), 14 deletions(-)
+
+diff --git a/crates/ironrdp-web/src/cursor.rs b/crates/ironrdp-web/src/cursor.rs
+index 4f498f58..56708d43 100644
+--- a/crates/ironrdp-web/src/cursor.rs
++++ b/crates/ironrdp-web/src/cursor.rs
+@@ -67,12 +67,13 @@ fn crop_transparent(pointer: &DecodedPointer) -> Option<DecodedPointer> {
+ 
+ /// `pointer` as the browser draws it: without its transparent margin, then scaled down to fit [`MAX_CURSOR_SIZE`].
+ ///
+-/// Returns `None` when `pointer` needs neither.
+-pub(crate) fn fit(pointer: &DecodedPointer) -> anyhow::Result<Option<DecodedPointer>> {
++/// Report the longest side after cropping, even when the bitmap needs no changes.
++pub(crate) fn fit(pointer: &DecodedPointer) -> anyhow::Result<(Option<DecodedPointer>, u16)> {
+     let cropped = crop_transparent(pointer);
+     let source = cropped.as_ref().unwrap_or(pointer);
++    let longest = source.width.max(source.height);
+     let Some(scaled) = scaled_to_fit(source) else {
+-        return Ok(cropped);
++        return Ok((cropped, longest));
+     };
+ 
+     #[expect(
+@@ -92,13 +93,16 @@ pub(crate) fn fit(pointer: &DecodedPointer) -> anyhow::Result<Option<DecodedPoin
+     .resize(source.bitmap_data.as_pixels(), bitmap_data.as_pixels_mut())
+     .context("failed to resize cursor")?;
+ 
+-    Ok(Some(DecodedPointer {
+-        width: scaled.width,
+-        height: scaled.height,
+-        hotspot_x: scaled.hotspot_x,
+-        hotspot_y: scaled.hotspot_y,
+-        bitmap_data,
+-    }))
++    Ok((
++        Some(DecodedPointer {
++            width: scaled.width,
++            height: scaled.height,
++            hotspot_x: scaled.hotspot_x,
++            hotspot_y: scaled.hotspot_y,
++            bitmap_data,
++        }),
++        longest,
++    ))
+ }
+ 
+ /// Largest pointer side a browser draws well as a CSS cursor.
+@@ -273,6 +277,17 @@ mod tests {
+         pointer(width, height, hotspot, &block)
+     }
+ 
++    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
++    #[cfg_attr(not(target_arch = "wasm32"), test)]
++    fn reported_side_excludes_padding_and_precedes_scaling() {
++        for side in [31, 32, 35, 38, 64] {
++            let pointer = pointer_with_block(64, 64, (0, 0), (0, 0), (9, side - 1));
++            let (bitmap, longest) = fit(&pointer).unwrap();
++            assert_eq!(longest, side);
++            assert_eq!(bitmap.unwrap().height, side.min(32));
++        }
++    }
++
+     // oracle: regression #2427, a 64x64 virtio-gpu pointer scaled whole showed its arrow at half size.
+     // oracle: mutant scaling the uncropped pointer, which makes it 32x32 with its hotspot at (5, 5), or taking the size
+     // or hotspot from it; the 40x20 crop scaled by 32/40 is 32x16, and its hotspot (5, 5) scales to (4, 4).
+@@ -281,6 +296,7 @@ mod tests {
+     fn a_pointer_is_cropped_before_it_is_scaled() {
+         let p = fit(&pointer_with_block(64, 64, (10, 10), (5, 5), (44, 24)))
+             .unwrap()
++            .0
+             .unwrap();
+         assert_eq!((p.width, p.height), (32, 16));
+         assert_eq!((p.hotspot_x, p.hotspot_y), (4, 4));
+@@ -294,6 +310,7 @@ mod tests {
+     fn a_pointer_scaled_after_cropping_keeps_only_its_pixels() {
+         let p = fit(&pointer_with_block(64, 64, (10, 10), (5, 5), (44, 24)))
+             .unwrap()
++            .0
+             .unwrap();
+         assert!(
+             p.bitmap_data.chunks_exact(4).all(|pixel| pixel[3] == 0xff),
+@@ -309,6 +326,7 @@ mod tests {
+     fn a_scaled_pointer_keeps_its_orientation() {
+         let p = fit(&pointer_with_block(64, 64, (10, 10), (5, 5), (44, 24)))
+             .unwrap()
++            .0
+             .unwrap();
+         let top_row: Vec<u8> = (0..32).map(|x| pixel(&p, x, 0)[0]).collect();
+         let left_column: Vec<u8> = (0..16).map(|y| pixel(&p, 0, y)[1]).collect();
+@@ -327,7 +345,7 @@ mod tests {
+     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+     #[cfg_attr(not(target_arch = "wasm32"), test)]
+     fn a_pointer_that_fits_once_cropped_is_only_cropped() {
+-        let p = fit(&pointer(64, 64, (2, 3), &[(1, 2), (12, 20)])).unwrap().unwrap();
++        let p = fit(&pointer(64, 64, (2, 3), &[(1, 2), (12, 20)])).unwrap().0.unwrap();
+         assert_eq!((p.width, p.height), (12, 19));
+         assert_eq!((p.hotspot_x, p.hotspot_y), (1, 1));
+         assert_eq!(pixel(&p, 0, 0), [1, 2, 0x80, 0xff]);
+@@ -340,6 +358,7 @@ mod tests {
+     fn an_oversized_pointer_without_a_margin_is_scaled() {
+         let p = fit(&pointer_with_block(64, 48, (10, 20), (0, 0), (63, 47)))
+             .unwrap()
++            .0
+             .unwrap();
+         assert_eq!((p.width, p.height), (32, 24));
+         assert_eq!((p.hotspot_x, p.hotspot_y), (5, 10));
+@@ -350,7 +369,7 @@ mod tests {
+     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+     #[cfg_attr(not(target_arch = "wasm32"), test)]
+     fn a_pointer_that_fits_without_a_margin_is_left_alone() {
+-        assert!(fit(&pointer(32, 32, (0, 0), &[(0, 0), (31, 31)])).unwrap().is_none());
++        assert!(fit(&pointer(32, 32, (0, 0), &[(0, 0), (31, 31)])).unwrap().0.is_none());
+     }
+ 
+     // oracle: mutant the scale applied to only one side, or the hotspot left unscaled
+@@ -384,11 +403,13 @@ mod tests {
+     fn a_long_thin_pointer_keeps_at_least_one_pixel_per_side() {
+         let wide = fit(&pointer_with_block(64, 1, (0, 0), (0, 0), (63, 0)))
+             .expect("the resizer accepts the scaled size")
++            .0
+             .unwrap();
+         assert_eq!((wide.width, wide.height), (32, 1));
+ 
+         let tall = fit(&pointer_with_block(1, 64, (0, 0), (0, 0), (0, 63)))
+             .expect("the resizer accepts the scaled size")
++            .0
+             .unwrap();
+         assert_eq!((tall.width, tall.height), (1, 32));
+     }
+diff --git a/crates/ironrdp-web/src/session.rs b/crates/ironrdp-web/src/session.rs
+index bb345538..4fe7f637 100644
+--- a/crates/ironrdp-web/src/session.rs
++++ b/crates/ironrdp-web/src/session.rs
+@@ -1627,7 +1627,7 @@ impl iron_remote_desktop::Session for Session {
+                         // Not applicable for web.
+                     }
+                     ActiveStageOutput::PointerBitmap(pointer) => {
+-                        let fitted = crate::cursor::fit(&pointer)?;
++                        let (fitted, longest) = crate::cursor::fit(&pointer)?;
+                         let pointer = fitted.as_ref().unwrap_or(&pointer);
+ 
+                         // Encode PNG.
+@@ -1646,7 +1646,8 @@ impl iron_remote_desktop::Session for Session {
+                         }
+ 
+                         // Encode PNG into Base64 data URL.
+-                        let mut style = "data:image/png;base64,".to_owned();
++                        // Keep the pre-scale size with the bitmap through CSS serialization.
++                        let mut style = format!("data:image/png;rdp-side={longest};base64,");
+                         base64::engine::general_purpose::STANDARD.encode_string(png_buffer, &mut style);
+ 
+                         self.set_cursor_style(CursorStyle::Url {

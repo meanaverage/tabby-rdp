@@ -104,3 +104,18 @@ test('a capped cursor is not drawn larger than the remote\'s pixels at a small s
     const data = png(21, 32)
     assert.equal(fitCursorStyle(`url(${data}) 3 3, default`, { remoteScale: 1.25, imageSet: true }), `image-set(url("${data}") 1.25x) 2 2, default`)
 })
+
+test('the reported cropped side distinguishes natural and reduced cursors at both Retina scales', () => {
+    for (const remoteScale of [1.5, 2]) {
+        for (const side of [31, 32, 35, 38, 64]) {
+            const bitmap = Math.min(side, 32)
+            const data = png(18, bitmap).replace(';base64', `;rdp-side=${side};base64`)
+            const style = `url("${data}") 6 6, default`
+            const density = Number((remoteScale * bitmap / side).toFixed(4))
+            const hot = Math.round(6 / density)
+            const fallback = side / remoteScale > 32 ? `, url("${data}") 6 6` : ''
+            const expected = `image-set(url("${data}") ${density}x) ${hot} ${hot}${fallback}, default`
+            assert.equal(fitCursorStyle(style, { remoteScale, imageSet: true }), density === 1 ? style : expected)
+        }
+    }
+})
