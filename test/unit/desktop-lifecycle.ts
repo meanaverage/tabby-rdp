@@ -20,7 +20,7 @@ const load = (Module as any)._load
 ;(Module as any)._load = function (request: string, ...rest: unknown[]) {
     return request in stubs ? stubs[request] : load.call(this, request, ...rest)
 }
-const { RemoteDesktopService } = require('../../dist/desktop.service.js')
+const { DesktopSession, RemoteDesktopService } = require('../../dist/desktop.service.js')
 const rdcleanpath = require('../../dist/rdcleanpath.js')
 const WebSocket = require('ws')
 
@@ -460,7 +460,7 @@ test('the first connection of a Windows desktop takes its size and its scale fro
     assert.ok(!older.some(line => line.startsWith('withExtension:desktopScaleFactor')), older.join('\n'))
 })
 
-test('a connection fits the remote\'s cursor to the screen, again as the desktop\'s scale changes, and leaves it alone once it ended', async t => {
+test('a connection fits the remote\'s cursor to the desktop\'s scale, again as the desktop\'s scale changes, and leaves it alone once it ended', async t => {
     screenOf(t, 1.5)
     const observers = new Set<() => void>()
     const replaced = { MutationObserver: (globalThis as any).MutationObserver, CSSStyleSheet: (globalThis as any).CSSStyleSheet, CSS: (globalThis as any).CSS }
@@ -483,8 +483,9 @@ test('a connection fits the remote\'s cursor to the screen, again as the desktop
     rdp.h264Supported = async () => false
     const pane = {}
     const s = session(svc, pane, ready)
-    const ends: (() => void)[] = []
-    s.onConnectionEnd = (f: () => void) => { ends.push(f) }
+    // The end of a connection as the desktop itself makes it; the parts this test has none of are left out.
+    const { onConnectionEnd, endConnection } = DesktopSession.prototype
+    Object.assign(s, { connectionDisposers: [], onConnectionEnd, endConnection: () => endConnection.call(s, false) })
     const running = svc.run(pane, target, s.spec, s, rdp, endpoint)
     await connected
     const header = Buffer.alloc(24)
@@ -501,11 +502,11 @@ test('a connection fits the remote\'s cursor to the screen, again as the desktop
     // Sharpness set to Standard while connected: the cursor is the remote's own again.
     svc.applySize(s, { width: 1280, height: 800, scale: 100 })
     assert.equal(canvas.style.cursor, sent)
-    for (const end of ends) { end() }
-    assert.equal(observers.size, 0, 'the canvas of a connection that ended is not watched')
-    assert.equal(s.remoteCursor, null)
+    assert.equal(observers.size, 1)
     finish({ reason: () => 'ended' })
     await running
+    assert.equal(observers.size, 0, 'the canvas of a connection that ended is not watched')
+    assert.equal(s.remoteCursor, null)
 })
 
 test('a sign-in that completes after its desktop was edited or removed doesn\'t save its password again', async t => {

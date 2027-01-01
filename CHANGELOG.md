@@ -4,8 +4,8 @@
 
 **Fixed**
 - Update the FreeRDP WebSocket transport dependency from `ws` 8.23.0 to 8.23.4, which fixes several denial-of-service faults through crafted frames and compressed data.
-- With Sharpness at Retina, a Windows desktop has the right scale from its first connection. Contributed by @wbbo ([#188](https://github.com/meanaverage/tabby-rdp/pull/188)).
-- With Sharpness at Retina, the remote desktop's pointer is drawn at its intended size. Contributed by @wbbo ([#189](https://github.com/meanaverage/tabby-rdp/pull/189)). It follows the screen when the window moves to one of another density.
+- IronRDP: with Sharpness at Retina, a Windows desktop is asked for its scale as it connects, not only once its size changes. Contributed by @wbbo ([#188](https://github.com/meanaverage/tabby-rdp/pull/188)).
+- IronRDP: with Sharpness at Retina, the remote desktop's pointer is drawn at its intended size, on every screen the window is moved to. Contributed by @wbbo ([#189](https://github.com/meanaverage/tabby-rdp/pull/189)).
 
 ## 0.7.0
 

@@ -24,8 +24,6 @@ const MAX_CURSOR_SIZE = 32
 const CAPPED_VISIBLE_RATIO = 0.77
 
 export interface CursorScale {
-    /** Local `window.devicePixelRatio`. */
-    dpr: number
     /** Remote session scale, e.g. 1.5 for 150%. */
     remoteScale: number
     /** Whether CSS `cursor: image-set()` is supported; defaults to a feature check in the page. */
@@ -55,19 +53,21 @@ function pngSize (dataUrl: string): { width: number, height: number } | null {
     }
 }
 
-/** Rewrite an IronRDP PNG cursor for the local screen density and remote scale; anything else is returned as it is. */
-export function fitCursorStyle (style: string, { dpr, remoteScale, imageSet = supportsImageSetCursor() }: CursorScale): string {
-    if (!imageSet || !(remoteScale > 1.05) || !(dpr > 0)) { return style }
+/**
+ * Rewrite an IronRDP PNG cursor for the remote scale; anything else is returned as it is. The result is the same on every
+ * screen: a density gives the cursor a size in the page's own pixels, in which the desktop's picture is drawn as well.
+ */
+export function fitCursorStyle (style: string, { remoteScale, imageSet = supportsImageSetCursor() }: CursorScale): string {
+    if (!imageSet || !(remoteScale > 1.05)) { return style }
     const match = URL_CURSOR.exec(style)
     if (!match) { return style }
     const [, , data, hotX, hotY, fallback = ', default'] = match
     const size = pngSize(data)
     if (!size) { return style }
     const capped = Math.max(size.width, size.height) === MAX_CURSOR_SIZE
-    // Physical pixels per bitmap pixel. Uncapped bitmaps already match the remote display; capped ones lost their
-    // margins and are restored to the ratio above.
-    const physicalPerPixel = capped ? Math.max(1, CAPPED_VISIBLE_RATIO * dpr) : dpr / remoteScale
-    const density = dpr / physicalPerPixel
+    // Uncapped bitmaps have the remote display's pixels; capped ones lost their margins and are restored to the ratio
+    // above, never larger than the remote's pixels would be.
+    const density = capped ? Math.min(remoteScale, 1 / CAPPED_VISIBLE_RATIO) : remoteScale
     const rounded = Number(density.toFixed(4))
     const x = Math.max(0, Math.round(Number(hotX) / rounded))
     const y = Math.max(0, Math.round(Number(hotY) / rounded))
@@ -80,16 +80,13 @@ export function supportsImageSetCursor (): boolean {
         && CSS.supports('cursor', 'image-set(url("data:image/png;base64,") 1x) 0 0, default')
 }
 
-const defaultDpr = (): number => window.devicePixelRatio || 1
-
 /**
  * Adjust the cursors IronRDP writes on its canvas in place. The component's own cursor callback sets `canvas.style.cursor`
  * directly; observing the canvas lets this run without changing the vendored component, and it reapplies the current
- * cursor when the remote scale or the screen's density changes. Returns null where the page has no MutationObserver.
+ * cursor when the remote scale changes. Returns null where the page has no MutationObserver.
  */
 export function watchRemoteCursor (
-    canvas: HTMLCanvasElement, remoteScale: () => number, dpr: () => number = defaultDpr,
-    imageSet = supportsImageSetCursor(),
+    canvas: HTMLCanvasElement, remoteScale: () => number, imageSet = supportsImageSetCursor(),
 ): RemoteCursorHandle | null {
     if (typeof MutationObserver !== 'function') { return null }
     let raw = canvas.style.cursor ?? ''
@@ -97,22 +94,9 @@ export function watchRemoteCursor (
     let active = true
     const apply = (value: string): void => {
         raw = value
-        const next = fitCursorStyle(raw, { dpr: dpr(), remoteScale: remoteScale(), imageSet })
+        const next = fitCursorStyle(raw, { remoteScale: remoteScale(), imageSet })
         applied = next
         if (next !== canvas.style.cursor) { canvas.style.cursor = next }
-    }
-    // The screen's density changes without a word from the remote: the window moves to another screen, or the page is
-    // zoomed. A desktop whose size follows its pane is resized then, one of a fixed size is not. A media query tells
-    // of leaving one density only, so each change asks for the next.
-    let density: MediaQueryList | null = null
-    const densityChanged = (): void => {
-        watchDensity()
-        apply(raw)
-    }
-    const watchDensity = (): void => {
-        density?.removeEventListener('change', densityChanged)
-        density = typeof matchMedia === 'function' ? matchMedia(`(resolution: ${dpr()}dppx)`) : null
-        density?.addEventListener('change', densityChanged)
     }
     const observer = new MutationObserver(() => {
         if (!active) { return }
@@ -121,7 +105,6 @@ export function watchRemoteCursor (
         if (current !== applied) { apply(current) }
     })
     observer.observe(canvas, { attributes: true, attributeFilter: ['style'] })
-    watchDensity()
     apply(raw)
     return {
         refresh (): void {
@@ -130,8 +113,6 @@ export function watchRemoteCursor (
         dispose (): void {
             active = false
             observer.disconnect()
-            density?.removeEventListener('change', densityChanged)
-            density = null
         },
     }
 }
