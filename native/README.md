@@ -28,8 +28,9 @@ Gateway transports, credential store and certificate/NLA prompts. Each FreeRDP a
 FreeRDP shares clipboard **text and files/folders** the ways the clipboard setting allows (both ways, only from the remote desktop, or
 off, which leaves the clipboard channel out); in view only, no clipboard goes either way. It does **not** yet implement pictures on the clipboard, audio
 playback/capture, shared folders, or Hyper-V VMConnect.
-The supplied FreeRDP 3.35.1 build uses bitmap decoding (and the graphics pipeline for GNOME), with H.264
-negotiation disabled. Authentication uses NTLM on every platform. Windows SSPI and Kerberos are not provided; the earlier native Windows client could use SSPI. Domain-policy behavior remains unqualified. Hyper-V consoles that inherit the global client setting continue to use IronRDP.
+The supplied FreeRDP 3.35.1 build uses bitmap decoding (and the graphics pipeline for GNOME), with both of FreeRDP's
+H.264 settings off. It decodes no H.264. FreeRDP still advertises graphics capability version 10.1, with which a server may
+choose AVC444; such frames are refused. Authentication uses NTLM on every platform. Windows SSPI and Kerberos are not provided; the earlier native Windows client could use SSPI. Domain-policy behavior remains unqualified. Hyper-V consoles that inherit the global client setting continue to use IronRDP.
 
 This is FreeRDP's core compiled to WebAssembly with Tabby's adapter and canvas. It is not FreeRDP's separate SDL/browser
 client. The bracketed PAM username handling, TLS-only consent, caching options and opaque desktop pixels are shared
@@ -50,7 +51,7 @@ capabilities determine which decoders run.
 
 ## Native comparison build
 
-Native builds are generated on demand for development and benchmarks, and retained as CI artifacts. They are not committed or published as dependencies. Build on each intended OS and CPU architecture. Requires Git, Node 18+, CMake, a C compiler and an OpenSSL 3 development
+Native builds are generated on demand for development and benchmarks, and retained as CI artifacts. They are not committed or published as dependencies. Build on each intended OS and CPU architecture. Requires Git, Node 18.18+, CMake, a C compiler and an OpenSSL 3 development
 installation with its license text. macOS also needs Xcode command-line tools; Linux needs `patchelf`; Windows
 needs Visual Studio C++ build tools (including `dumpbin`), Perl and Ninja for the target architecture.
 

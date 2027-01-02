@@ -31,7 +31,9 @@ if (createHash('sha256').update(readFileSync(archive)).digest('hex') !== manifes
 // Re-extract the verified source on every build, so stale local source edits cannot enter the artifact.
 rmSync(source, { recursive: true, force: true })
 run('cmake', ['-E', 'tar', 'xzf', archive], { cwd: work })
-run('cmake', ['-S', join(root, 'native'), '-B', build, '-DCMAKE_BUILD_TYPE=Release', `-DOPENSSL_ROOT_DIR=${openssl}`, `-DFREERDP_SOURCE_DIR=${source}`, ...args])
+run('cmake', ['-S', join(root, 'native'), '-B', build, '-DCMAKE_BUILD_TYPE=Release', `-DOPENSSL_ROOT_DIR=${openssl}`,
+    // (last, so that no argument given puts another source in place of the verified one, which BUILD.json names)
+    ...args, `-DFREERDP_SOURCE_DIR=${source}`])
 run('cmake', ['--build', build, '--config', 'Release', '--parallel', '8', '--target', 'tabby-freerdp'])
 
 function walk(dir) {
