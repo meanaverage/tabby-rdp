@@ -178,3 +178,66 @@ test('expired requests are discarded before duplicate stream validation', async 
     assert.equal(requests, 2)
     assert.equal(sent.length, before, 'no stale failure is sent on the reused stream')
 })
+
+test('FreeRDP uploads succeed through FileTransfer against a rebuilt provider with defersUploadActivation', async t => {
+    const { mkdtempSync, realpathSync, rmSync, writeFileSync } = await import('node:fs')
+    const { tmpdir } = await import('node:os')
+    const { join } = await import('node:path')
+    const { FileTransfer, entriesFor } = require('../../dist/fileTransfer.js')
+    const prevDoc = (globalThis as any).document
+    ;(globalThis as any).document = { createElement: () => ({ className: '', textContent: '', title: '', append () { }, addEventListener () { }, remove () { } }) }
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'trd-freerdp-rebuilt-')))
+    t.after(() => {
+        (globalThis as any).document = prevDoc
+        rmSync(dir, { recursive: true, force: true })
+    })
+    const diskFile = join(dir, 'hello.txt')
+    writeFileSync(diskFile, 'hello-disk')
+
+    // Simulates the patched/rebuilt RdpFileTransferProvider where defersUploadActivation is true
+    // and uploadFiles() falls back to activating uploadState if a subclass overrides sendInitiateFileCopy().
+    const { RdpFileTransferProvider } = await import(pathToFileURL(resolve('vendor/iron-remote-desktop-rdp.js')).href)
+    class PatchedLikeBase extends RdpFileTransferProvider {
+        readonly defersUploadActivation = true
+        private _pendingState: any
+        uploadFiles (files: any[]) {
+            const origSend = this.sendInitiateFileCopy.bind(this)
+            let baseActivated = false
+            this.sendInitiateFileCopy = (infos: any[]) => origSend(infos)
+            const handle = super.uploadFiles(files)
+            if (!baseActivated && this.uploadState) {
+                this.emit('upload-dispatched', this.uploadState.transferIds, this.uploadState.droppedFiles)
+            }
+            return handle
+        }
+    }
+
+    const sent: { type: string, data: Buffer }[] = []
+    const ways = { toRemote: true, fromRemote: true }
+    const Provider = freeRDPFileProvider(
+        PatchedLikeBase,
+        (type: string, data: Buffer) => sent.push({ type, data }),
+        () => ways,
+        () => {},
+    )
+    const layer = {
+        addEventListener () { }, removeEventListener () { }, contains: () => false,
+        classList: { add () { }, remove () { }, toggle () { } }, appendChild () { },
+    }
+    const files = new FileTransfer({ RdpFileTransferProvider: Provider }, layer, () => { }, () => ways)
+    t.after(() => files.dispose())
+
+    assert.equal(files.provider.defersUploadActivation, false, 'FreeRDP provider dispatches synchronously and must not inherit deferred activation')
+
+    const upload = files.send(entriesFor([diskFile]).entries, true)
+    assert.ok(upload)
+    assert.equal(sent[0].type, 'o')
+    const generation = sent[0].data.readUInt32BE(0)
+    files.provider.receive('a', Buffer.concat([numbers(generation), Buffer.from([1])]))
+    files.provider.receive('q', numbers(generation, 51, 0, 1, 0, 0, 8))
+    assert.equal(sent.at(-1)!.data.readBigUInt64LE(12), 10n)
+    files.provider.receive('q', numbers(generation, 52, 0, 2, 0, 0, 10))
+    await upload
+    assert.equal(sent.at(-1)!.data.readUInt32BE(8), 0, 'first RANGE request must succeed')
+    assert.equal(sent.at(-1)!.data.subarray(12).toString(), 'hello-disk')
+})

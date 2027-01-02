@@ -1982,3 +1982,375 @@ test('cached file acceptance is invalidated by remote clipboard text updates and
         assert.equal(h.wire.length, 2)
     }
 })
+
+test('narrowing clipboard permission to remote-only drops queued IronRDP text offers before the file reply flushes them', { skip: process.platform === 'win32' }, async t => {
+    const rdp = await loadBundledRdp()
+    const { setUpClipboard } = require('../../dist/clipboard.js')
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'trd-narrow-text-'))
+    t.after(() => { fs.rmSync(home, { recursive: true, force: true }); copied.splice(0) })
+    const doc = path.join(home, 'a.txt')
+    fs.writeFileSync(doc, 'file-a')
+
+    // Minimal shared coordinator mirroring OutboundFormatListCoordinator's permission guard and cancellation.
+    function makeSharedCoordinator () {
+        let seq = 0
+        const outstanding: any[] = []
+        let queued: any = null
+        let lastManual: any = null
+        let sendAllowed: (() => boolean) | null = null
+        const coord: any = {
+            isSynchronized: () => true,
+            onSynchronized: () => () => { },
+            onAnnouncement: () => () => { },
+            takeLastManualClipboardOffer () { const o = lastManual; lastManual = null; return o },
+            setClipboardSendAllowed (fn: (() => boolean) | null) { sendAllowed = fn },
+            cancelQueuedClipboard () {
+                if (queued?.kind === 'clipboard') {
+                    const dropped = queued
+                    queued = null
+                    if (lastManual?.id === dropped.id) lastManual = null
+                    dropped.resolve('superseded')
+                }
+            },
+            announceClipboard (send: () => Promise<void>, manual = false) {
+                if (queued) { const old = queued; queued = null; old.resolve('superseded') }
+                for (const pending of outstanding) pending.resolve('superseded')
+                let resolve!: (o: string) => void
+                const answered = new Promise<string>(r => { resolve = r })
+                const entry: any = { id: ++seq, kind: 'clipboard', send, answered, resolve, sent: false, initiallyQueued: false }
+                const handle = {
+                    id: entry.id, kind: 'clipboard', answered,
+                    get queued () { return entry.initiallyQueued },
+                    isSent: () => entry.sent,
+                    markTimedOut () { }, cancelIfUnsent () { if (queued === entry) { queued = null; resolve('superseded') } },
+                }
+                if (manual) lastManual = handle
+                if (outstanding.some(e => e.kind === 'files')) {
+                    entry.initiallyQueued = true
+                    queued = entry
+                    return Promise.resolve()
+                }
+                if (sendAllowed && !sendAllowed()) { resolve('superseded'); return Promise.resolve() }
+                entry.sent = true
+                outstanding.push(entry)
+                return send()
+            },
+            announceFiles (send: () => void, owner?: unknown) {
+                let resolve!: (o: string) => void
+                const answered = new Promise<string>(r => { resolve = r })
+                const entry: any = { id: ++seq, kind: 'files', owner, send, answered, resolve }
+                outstanding.push(entry)
+                send()
+                return { id: entry.id, kind: 'files', answered, markTimedOut () { }, cancelIfUnsent () { } }
+            },
+            handleFormatListResponse (ok: boolean) {
+                const answered = outstanding.shift()
+                if (!answered) return null
+                answered.resolve(ok ? 'accepted' : 'refused')
+                if (outstanding.length === 0 && queued) {
+                    const next = queued
+                    queued = null
+                    if (next.kind === 'clipboard' && sendAllowed && !sendAllowed()) {
+                        next.resolve('superseded')
+                    } else {
+                        next.sent = true
+                        outstanding.push(next)
+                        void next.send()
+                    }
+                }
+                return { id: answered.id, kind: answered.kind, owner: answered.owner, alreadySettled: false }
+            },
+        }
+        return coord
+    }
+
+    // Case A: Narrowing via applyClipboard (stopSending + files.revoke) cancels the queued text offer.
+    {
+        const coord = makeSharedCoordinator()
+        const h = pasteHarness(t, rdp, { coordinator: coord })
+        let toRemote = true
+        ;(h.session.files as any).ways = () => ({ toRemote, fromRemote: true })
+        const ui = {
+            enableFileTransfer (provider: any) {
+                provider.onUploadStarted = () => { }
+                provider.onUploadFinished = () => { }
+            },
+            setEnableClipboard () { },
+            async setClipboardPaused () { },
+        }
+        const setup = setUpClipboard(ui, h.session.files.provider, 'both', () => toRemote)
+        h.session.stopSending = setup.stopSending
+        const textWire: string[] = []
+        h.session.ui.sendClipboardData = () => coord.announceClipboard(async () => { textWire.push('secret-text') }, true)
+
+        copied.splice(0, copied.length, doc)
+        assert.equal(h.svc.pasteClipboardFiles(h.pane), true)
+        assert.equal(h.wire.length, 1)
+
+        // Queue a manual text broadcast behind the unanswered file offer.
+        copied.splice(0)
+        assert.equal(h.svc.pasteToAll(h.pane), 1)
+        await flushMicrotasks()
+        assert.deepEqual(textWire, [], 'text broadcast must wait behind unanswered file offer')
+
+        // Narrow clipboard sharing to remote-only before the file reply arrives.
+        toRemote = false
+        h.svc.applyClipboard(h.session, 'fromRemote')
+        await h.answer(true)
+        await flushMicrotasks()
+        assert.deepEqual(textWire, [], 'narrowed clipboard must never flush queued text FormatList to remote')
+        assert.deepEqual(h.sent, [], 'narrowed clipboard must not send Ctrl+V')
+    }
+
+    // Case B: Even without revoke(), flipping ways().toRemote false blocks dispatch via setClipboardSendAllowed.
+    {
+        const coord = makeSharedCoordinator()
+        const h = pasteHarness(t, rdp, { coordinator: coord })
+        let toRemote = true
+        ;(h.session.files as any).ways = () => ({ toRemote, fromRemote: true })
+        const textWire: string[] = []
+        h.session.ui.sendClipboardData = () => coord.announceClipboard(async () => { textWire.push('secret-text-2') }, true)
+
+        copied.splice(0, copied.length, doc)
+        assert.equal(h.svc.pasteClipboardFiles(h.pane), true)
+        copied.splice(0)
+        assert.equal(h.svc.pasteToAll(h.pane), 1)
+        await flushMicrotasks()
+
+        toRemote = false
+        await h.answer(true)
+        await flushMicrotasks()
+        assert.deepEqual(textWire, [], 'permission guard must block queued text even without explicit revoke')
+        assert.deepEqual(h.sent, [])
+    }
+})
+
+test('remote clipboard offer cancels a still-pending file paste wait so an older reply cannot send Ctrl+V onto remote text', { skip: process.platform === 'win32' }, async t => {
+    const rdp = await loadBundledRdp()
+    const { numbers } = require('../../dist/freerdp.js')
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'trd-remote-cancel-'))
+    t.after(() => { fs.rmSync(home, { recursive: true, force: true }); copied.splice(0) })
+    const doc = path.join(home, 'a.txt')
+    fs.writeFileSync(doc, 'alpha')
+    copied.splice(0, copied.length, doc)
+
+    // IronRDP: remote text FormatList arrives while file paste is still waiting for FormatListResponse.
+    {
+        const h = pasteHarness(t, rdp)
+        assert.equal(h.svc.pasteClipboardFiles(h.pane), true)
+        assert.equal(h.wire.length, 1)
+        // Remote copies text before the older file reply arrives.
+        h.session.files.remoteClipboardChanged()
+        // Older acceptance arrives afterwards: must NOT send Ctrl+V onto the remote's new text.
+        await h.answer(true)
+        assert.deepEqual(h.sent, [], 'stale file reply after remote text offer must not fire Ctrl+V')
+        // Next file paste must re-announce fresh rather than reusing cached acceptance.
+        assert.equal(h.session.files.pasteClipboardFiles(), 'offered')
+        assert.equal(h.wire.length, 2)
+    }
+
+    // FreeRDP: remote text arrives while file paste is still waiting for helper acknowledgement.
+    {
+        const h = pasteHarness(t, rdp, { freerdp: true })
+        assert.equal(h.svc.pasteClipboardFiles(h.pane), true)
+        assert.equal(h.wire.length, 1)
+        h.session.files.remoteClipboardChanged()
+        h.session.files.provider.receive('a', Buffer.concat([numbers(1), Buffer.from([1])]))
+        await settle()
+        assert.deepEqual(h.sent, [], 'FreeRDP stale file reply after remote text must not fire Ctrl+V')
+    }
+})
+
+test('queued IronRDP text broadcast timeout does not send Ctrl+V before deferred send succeeds and settles', { skip: process.platform === 'win32' }, async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const rdp = await loadBundledRdp()
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'trd-queued-text-timeout-'))
+    t.after(() => { fs.rmSync(home, { recursive: true, force: true }); copied.splice(0) })
+    const doc = path.join(home, 'a.txt')
+    fs.writeFileSync(doc, 'alpha')
+
+    function makeQueuedCoordinator () {
+        let seq = 0
+        const outstanding: any[] = []
+        let queued: any = null
+        let lastManual: any = null
+        return {
+            isSynchronized: () => true,
+            onSynchronized: () => () => { },
+            onAnnouncement: () => () => { },
+            takeLastManualClipboardOffer () { const o = lastManual; lastManual = null; return o },
+            announceFiles (send: () => void, owner?: unknown) {
+                let resolve!: (o: string) => void
+                const answered = new Promise<string>(r => { resolve = r })
+                const entry: any = { id: ++seq, kind: 'files', owner, send, answered, resolve, timedOut: false }
+                outstanding.push(entry)
+                send()
+                return { id: entry.id, kind: 'files', answered, markTimedOut () { }, cancelIfUnsent () { } }
+            },
+            announceClipboard (send: () => Promise<void>, manual = false) {
+                if (queued) { const old = queued; queued = null; old.resolve('superseded') }
+                for (const pending of outstanding) pending.resolve('superseded')
+                let resolve!: (o: string) => void
+                const answered = new Promise<string>(r => { resolve = r })
+                const entry: any = { id: ++seq, kind: 'clipboard', send, answered, resolve, sent: false, initiallyQueued: true, timedOut: false }
+                const dispatch = () => {
+                    entry.sent = true
+                    outstanding.push(entry)
+                    Promise.resolve().then(() => entry.send()).catch(() => {
+                        const i = outstanding.indexOf(entry)
+                        if (i >= 0) outstanding.splice(i, 1)
+                        entry.resolve('failed')
+                    })
+                }
+                const handle = {
+                    id: entry.id,
+                    kind: 'clipboard',
+                    answered,
+                    queued: true,
+                    isSent: () => entry.sent,
+                    markTimedOut () {
+                        if (queued === entry) {
+                            queued = null
+                            for (const p of outstanding) p.timedOut = true
+                            dispatch()
+                            return
+                        }
+                        if (outstanding.includes(entry)) {
+                            entry.timedOut = true
+                            entry.resolve('failed')
+                        }
+                    },
+                    cancelIfUnsent () { },
+                }
+                if (manual) lastManual = handle
+                queued = entry
+                return Promise.resolve()
+            },
+            handleFormatListResponse (ok: boolean) {
+                const answered = outstanding.shift()
+                if (!answered) return null
+                answered.resolve(ok ? 'accepted' : 'refused')
+                if (outstanding.length === 0 && queued) {
+                    const next = queued
+                    queued = null
+                    next.sent = true
+                    outstanding.push(next)
+                    Promise.resolve().then(() => next.send()).catch(() => {
+                        const i = outstanding.indexOf(next)
+                        if (i >= 0) outstanding.splice(i, 1)
+                        next.resolve('failed')
+                    })
+                }
+                return { id: answered.id, kind: answered.kind, owner: answered.owner, alreadySettled: false }
+            },
+        }
+    }
+
+    // Case A: Deferred send fails on timeout -> zero Ctrl+V sent.
+    {
+        const coord = makeQueuedCoordinator()
+        const h = pasteHarness(t, rdp, { coordinator: coord })
+        h.session.ui.sendClipboardData = () => coord.announceClipboard(async () => { throw new Error('WASM send failed') }, true)
+        copied.splice(0, copied.length, doc)
+        h.svc.pasteClipboardFiles(h.pane)
+        copied.splice(0)
+        h.svc.pasteToAll(h.pane)
+        await flushMicrotasks()
+        t.mock.timers.tick(3000)
+        await flushMicrotasks()
+        assert.deepEqual(h.sent, [], 'deferred text send failure must not authorize Ctrl+V')
+    }
+
+    // Case B: Deferred send succeeds on timeout -> Ctrl+V waits until send completes AND FormatListResponse confirms it.
+    {
+        const coord = makeQueuedCoordinator()
+        const h = pasteHarness(t, rdp, { coordinator: coord })
+        const events: string[] = []
+        let finishSend!: () => void
+        h.session.ui.ctrlV = () => { events.push('Ctrl+V'); h.sent.push('Ctrl+V') }
+        h.session.ui.sendClipboardData = () => coord.announceClipboard(async () => {
+            events.push('text-send-start')
+            await new Promise<void>(r => { finishSend = r })
+            events.push('text-send-done')
+        }, true)
+
+        copied.splice(0, copied.length, doc)
+        h.svc.pasteClipboardFiles(h.pane)
+        copied.splice(0)
+        h.svc.pasteToAll(h.pane)
+        await flushMicrotasks()
+
+        // First timeout releases stuck file offer and starts dispatching text; Ctrl+V must NOT fire yet.
+        t.mock.timers.tick(3000)
+        await flushMicrotasks()
+        assert.deepEqual(events, ['text-send-start'], 'Ctrl+V must not fire while deferred text send is in flight')
+
+        finishSend()
+        await flushMicrotasks()
+        assert.deepEqual(events, ['text-send-start', 'text-send-done'], 'Ctrl+V must still wait for acknowledgement')
+
+        // First reply drains stuck file offer; second reply confirms text -> Ctrl+V fires strictly last.
+        h.session.files.provider.handleFormatListResponse(true)
+        await flushMicrotasks()
+        assert.deepEqual(events, ['text-send-start', 'text-send-done'])
+        h.session.files.provider.handleFormatListResponse(true)
+        await flushMicrotasks()
+        assert.deepEqual(events, ['text-send-start', 'text-send-done', 'Ctrl+V'])
+    }
+
+    // Case C: Deferred send succeeds on timeout, but confirmation never arrives -> fails cleanly with zero Ctrl+V.
+    {
+        const coord = makeQueuedCoordinator()
+        const h = pasteHarness(t, rdp, { coordinator: coord })
+        let sentCount = 0
+        h.session.ui.sendClipboardData = () => coord.announceClipboard(async () => { sentCount++ }, true)
+        copied.splice(0, copied.length, doc)
+        h.svc.pasteClipboardFiles(h.pane)
+        copied.splice(0)
+        h.svc.pasteToAll(h.pane)
+        await flushMicrotasks()
+
+        t.mock.timers.tick(3000)
+        await flushMicrotasks()
+        assert.equal(sentCount, 1)
+        assert.deepEqual(h.sent, [])
+
+        t.mock.timers.tick(3000)
+        await flushMicrotasks()
+        assert.deepEqual(h.sent, [], 'unconfirmed deferred text broadcast must fail cleanly without Ctrl+V')
+    }
+})
+
+test('LocalFormatListCoordinator times out lost drop reply slot even after remote read or remote-copy teardown disarms watchdog', { skip: process.platform === 'win32' }, async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const rdp = await loadBundledRdp()
+
+    // (a) Remote sends FileContentsRequest (disarming pasteAckTimeout) before lost FormatListResponse.
+    {
+        const h = pasteHarness(t, rdp)
+        const upload = h.session.files.send([new File(['abcdefgh'], 'drop.txt')])
+        assert.ok(upload)
+        h.session.files.provider.handleFileContentsRequest({ streamId: 1, index: 0, flags: rdp.FileContentsFlags.SIZE, position: 0, size: 8 })
+        t.mock.timers.tick(10_000)
+        await flushMicrotasks()
+        assert.equal(h.session.files.isSynchronized(), false, 'lost drop reply slot must time out even after remote read disarmed watchdog')
+        h.session.files.provider.handleFormatListResponse(true)
+        await flushMicrotasks()
+        assert.equal(h.session.files.isSynchronized(), true)
+    }
+
+    // (b) Remote copies files (tearing down upload and clearing pasteAckTimeout) before lost FormatListResponse.
+    {
+        const h = pasteHarness(t, rdp)
+        const upload = h.session.files.send([new File(['drop'], 'drop.txt')])
+        assert.ok(upload)
+        h.session.files.provider.handleFilesAvailable([{ name: 'remote.txt', size: 1 }], 7)
+        await upload
+        t.mock.timers.tick(10_000)
+        await flushMicrotasks()
+        assert.equal(h.session.files.isSynchronized(), false, 'lost drop reply slot must time out even after remote-copy teardown')
+        h.session.files.provider.handleFormatListResponse(true)
+        await flushMicrotasks()
+        assert.equal(h.session.files.isSynchronized(), true)
+    }
+})

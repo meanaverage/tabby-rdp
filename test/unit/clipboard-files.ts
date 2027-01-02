@@ -424,3 +424,198 @@ test('queueing a replacement file offer before the earlier answer never serves t
         c.files.dispose()
     }
 })
+
+test('IronRDP serves A bytes across the WASM handoff and under A lock after B dispatches, preserving dataId and offerId', async t => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'trd-handoff-lock-')))
+    t.after(() => rmSync(dir, { recursive: true, force: true }))
+    const diskA = join(dir, 'A.txt')
+    const diskB = join(dir, 'B.txt')
+    writeFileSync(diskA, 'DISK-AAA')
+    writeFileSync(diskB, 'DISK-BBBBBB-LONG')
+
+    // Stand-in for the rebuilt Patch 0088 RdpFileTransferProvider with immutable offer/lock snapshots.
+    const seenRequests: any[] = []
+    class PatchedProvider {
+        readonly defersUploadActivation = true
+        private nextOfferId = 1
+        private listeners = new Map<string, Set<(...args: any[]) => void>>()
+        private snapshots = new Map<number, any[]>()
+        private locks = new Map<number, any[]>()
+        private activeOfferId = 0
+        private outstanding: Array<{ owner: number, resolve: (o: string) => void }> = []
+        private queued: { owner: number, send: () => void, resolve: (o: string) => void } | null = null
+        private lastOffer: any = null
+        private coordinator: any
+
+        constructor () {
+            let seq = 0
+            this.coordinator = {
+                isSynchronized: () => true,
+                onSynchronized: () => () => { },
+                onAnnouncement: () => () => { },
+                takeLastManualClipboardOffer: () => null,
+                announceFiles: (send: () => void, owner: number) => {
+                    let resolve!: (o: string) => void
+                    const answered = new Promise<string>(r => { resolve = r })
+                    const entry = { owner, send, resolve }
+                    if (this.outstanding.length === 0) {
+                        this.outstanding.push({ owner, resolve })
+                        send()
+                    } else {
+                        this.queued = entry
+                    }
+                    return { id: ++seq, kind: 'files', answered, markTimedOut () { }, cancelIfUnsent () { } }
+                },
+                handleFormatListResponse: (ok: boolean) => {
+                    const answered = this.outstanding.shift()
+                    if (!answered) return null
+                    answered.resolve(ok ? 'accepted' : 'refused')
+                    if (this.outstanding.length === 0 && this.queued) {
+                        const next = this.queued
+                        this.queued = null
+                        this.outstanding.push({ owner: next.owner, resolve: next.resolve })
+                        next.send()
+                    }
+                    return { id: answered.owner, kind: 'files', owner: answered.owner, alreadySettled: false }
+                },
+            }
+        }
+
+        on (event: string, fn: (...args: any[]) => void) {
+            if (!this.listeners.has(event)) this.listeners.set(event, new Set())
+            this.listeners.get(event)!.add(fn)
+        }
+        emit (event: string, ...args: any[]) {
+            for (const fn of this.listeners.get(event) ?? []) fn(...args)
+        }
+        getFormatListCoordinator () { return this.coordinator }
+        getLastFileOffer () { return this.lastOffer }
+        getUploadFilesForRequest (req: { dataId?: number, offerId?: number }) {
+            if (req.dataId !== undefined) return this.locks.get(req.dataId)
+            if (req.offerId !== undefined) return this.snapshots.get(req.offerId)
+            return this.snapshots.get(this.activeOfferId)
+        }
+        uploadFiles (entries: any[]) {
+            const offerId = this.nextOfferId++
+            this.lastOffer = this.coordinator.announceFiles(() => {
+                this.snapshots.set(offerId, entries)
+                this.activeOfferId = offerId
+                this.emit('upload-dispatched', new Map(), entries, offerId)
+            }, offerId)
+            return { transferIds: new Map(), completion: new Promise<void>(() => { }) }
+        }
+        handleLock (dataId: number, offerId: number) {
+            const snap = this.snapshots.get(offerId)
+            if (snap) this.locks.set(dataId, snap)
+        }
+        handleUnlock (dataId: number) { this.locks.delete(dataId) }
+        handleFormatListResponse (ok: boolean) {
+            this.coordinator.handleFormatListResponse(ok)
+            this.emit('format-list-response', ok)
+        }
+        handleFileContentsRequest (req: any) {
+            seenRequests.push({ ...req })
+            const entries = this.getUploadFilesForRequest(req)
+            const file = entries?.[req.index]?.file
+            if (!file) {
+                this.sendSubmitFileContents(req.streamId, true, new Uint8Array())
+                return
+            }
+            if (req.flags === 1) {
+                const buf = new Uint8Array(8)
+                new DataView(buf.buffer).setBigUint64(0, BigInt(file.size), true)
+                this.sendSubmitFileContents(req.streamId, false, buf)
+                return
+            }
+            const reader = new (globalThis as any).FileReader()
+            reader.onload = () => this.sendSubmitFileContents(req.streamId, false, new Uint8Array(reader.result))
+            reader.readAsArrayBuffer(file.slice(req.position, req.position + req.size))
+        }
+        sendSubmitFileContents (_streamId: number, _isError: boolean, _data: Uint8Array) { }
+        clearUploadSnapshots () { this.snapshots.clear(); this.locks.clear() }
+        dispose () { this.clearUploadSnapshots() }
+    }
+
+    const layer = {
+        addEventListener () { }, removeEventListener () { }, contains: () => false,
+        classList: { add () { }, remove () { }, toggle () { } }, appendChild () { },
+    }
+    const handedOut: { streamId: number, isError: boolean, text: string }[] = []
+    const files = new FileTransfer({ RdpFileTransferProvider: PatchedProvider }, layer, () => { }, () => BOTH)
+    t.after(() => files.dispose())
+    const submitWaiters: (() => void)[] = []
+    files.submit = (streamId: number, isError: boolean, data: Uint8Array) => {
+        handedOut.push({ streamId, isError, text: new TextDecoder().decode(data) })
+        for (const notify of submitWaiters.splice(0)) notify()
+    }
+    const waitFor = async (count: number) => {
+        while (handedOut.length < count) {
+            await new Promise<void>(resolve => submitWaiters.push(resolve))
+        }
+    }
+
+    // Offer A dispatches (offerId = 1); remote locks A under dataId = 42; B queues behind A (offerId = 2).
+    files.send(entriesFor([diskA]).entries, true)
+    files.provider.handleLock(42, 1)
+    files.send(entriesFor([diskB]).entries, true)
+
+    // (a) A's FormatListResponse flushes B onto WASM BEFORE an already-queued content request for A arrives.
+    files.provider.handleFormatListResponse(true)
+    files.provider.handleFileContentsRequest({ streamId: 10, index: 0, flags: 1, position: 0, size: 8, offerId: 1 })
+    files.provider.handleFileContentsRequest({ streamId: 11, index: 0, flags: 2, position: 0, size: 8, offerId: 1 })
+    await waitFor(2)
+    assert.deepEqual(handedOut.map(h => [h.streamId, h.isError, h.text]), [
+        [10, false, '\x08\0\0\0\0\0\0\0'],
+        [11, false, 'DISK-AAA'],
+    ])
+    assert.equal(seenRequests[0].offerId, 1, 'FileTransfer must preserve offerId when forwarding')
+    assert.equal(seenRequests[1].offerId, 1, 'FileTransfer must preserve offerId for RANGE')
+
+    // (b) After B's FormatList is accepted, a content request carrying A's lock (dataId: 42) still serves A.
+    files.provider.handleFormatListResponse(true)
+    files.provider.handleFileContentsRequest({ streamId: 12, index: 0, flags: 2, position: 0, size: 8, dataId: 42 })
+    await waitFor(3)
+    assert.deepEqual([handedOut[2].streamId, handedOut[2].isError, handedOut[2].text], [12, false, 'DISK-AAA'])
+    assert.equal(seenRequests[2].dataId, 42, 'FileTransfer must preserve dataId when forwarding')
+
+    // Unlocking dataId 42 stops serving A and fails instead of serving B.
+    files.provider.handleUnlock(42)
+    files.provider.handleFileContentsRequest({ streamId: 13, index: 0, flags: 2, position: 0, size: 8, dataId: 42 })
+    await waitFor(4)
+    assert.deepEqual([handedOut[3].streamId, handedOut[3].isError], [13, true])
+
+    // B's own request serves B's bytes.
+    files.provider.handleFileContentsRequest({ streamId: 14, index: 0, flags: 2, position: 0, size: 16, offerId: 2 })
+    await waitFor(5)
+    assert.deepEqual([handedOut[4].streamId, handedOut[4].isError, handedOut[4].text], [14, false, 'DISK-BBBBBB-LONG'])
+})
+
+test('offerReasons stays bounded across repeated completed and rejected uploads', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const c = transfer(BOTH)
+    try {
+        // 50 repeated completed uploads must clear currentOffer on completion and leave offerReasons empty.
+        for (let i = 0; i < 50; i++) {
+            const done = c.files.send([new File(['ok'], `done-${i}.txt`)])
+            assert.ok(done)
+            c.provider.handleFormatListResponse(true)
+            await c.paste(2)
+            await done
+        }
+        assert.equal((c.files as any).currentOffer, null, 'completed upload must clear currentOffer')
+        assert.equal((c.files as any).offerReasons.size, 0, 'completed uploads must not grow offerReasons')
+
+        // 50 repeated refused uploads must keep offerReasons bounded.
+        for (let i = 0; i < 50; i++) {
+            const done = c.files.send([new File(['no'], `refused-${i}.txt`)])
+            assert.ok(done)
+            const waited = c.files.offerAnswered(3000)
+            c.provider.handleFormatListResponse(false)
+            assert.equal(await waited, false)
+            await done
+        }
+        assert.ok((c.files as any).offerReasons.size <= 32, `expected offerReasons <= 32, got ${(c.files as any).offerReasons.size}`)
+    } finally {
+        c.files.dispose()
+    }
+})

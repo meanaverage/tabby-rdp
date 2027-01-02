@@ -6,27 +6,402 @@ Subject: [PATCH] fix(web-client): serialize outbound clipboard offers and
 
 Coordinate outbound FormatList announcements across automatic clipboard monitoring, empty clipboard withdrawals, manual clipboard sends, and file-list uploads on one connection.
 
-File offers wait behind any unanswered outbound announcement, keep the currently advertised upload serving until a queued replacement actually dispatches onto the wire, coalesce while queued, mark unanswered watchdog timeouts on the coordinator without stalling focused text sync, and roll back the coordinator slot if Rust rejects initiate_file_copy without emitting a FormatList. Text announcements wait behind a live file offer, preserve a pending manual text broadcast when the focused monitor observes identical content, and notify coordinator listeners on incoming remote clipboard updates including unfocused panes.
+File offers wait behind any unanswered outbound announcement, bind each offer and incoming clipboard lock to an immutable snapshot so replacement offers cannot serve newer bytes across the WASM handoff or under an earlier lock, coalesce while queued, activate cleanly even when a subclass overrides sendInitiateFileCopy, use an independent coordinator reply-slot timeout so lost responses cannot stall focused text sync after reads or remote-copy teardown, and roll back the coordinator slot if Rust rejects initiate_file_copy without emitting a FormatList.
+
+Text announcements wait behind a live file offer, cancel and recheck outbound clipboard permissions before deferred dispatch, preserve a pending manual text broadcast when the focused monitor observes identical content, defer settling a queued manual text offer on timeout until its deferred send completes and settles, and notify coordinator listeners immediately when a remote FormatList arrives.
 ---
- crates/ironrdp-web/src/session.rs             | 191 ++++++++-
- .../src/RdpFileTransferProvider.test.ts       | 244 ++++++++++-
- .../src/RdpFileTransferProvider.ts            | 389 ++++++++++++-----
- .../iron-remote-desktop-rdp/src/extensions.ts |   4 +
- .../src/interfaces/FileTransferProvider.ts    |  42 ++
+ crates/ironrdp-web/src/clipboard.rs           | 226 +++++-
+ crates/ironrdp-web/src/session.rs             | 267 ++++++-
+ .../src/FileTransfer.ts                       |   2 +
+ .../src/RdpFileTransferProvider.test.ts       | 483 ++++++++++-
+ .../src/RdpFileTransferProvider.ts            | 754 ++++++++++++++----
+ .../iron-remote-desktop-rdp/src/extensions.ts |  18 +-
+ .../src/interfaces/FileTransferProvider.ts    |  52 ++
  web-client/iron-remote-desktop/src/main.ts    |   8 +-
- .../src/services/clipboard.service.ts         |   7 +-
- .../src/services/format-list-coordinator.ts   | 404 ++++++++++++++++++
- .../services/formatListCoordination.test.ts   | 370 ++++++++++++++++
- .../src/services/remote-desktop.service.ts    | 103 ++++-
- 10 files changed, 1616 insertions(+), 146 deletions(-)
+ .../src/services/clipboard.service.ts         |   8 +-
+ .../src/services/format-list-coordinator.ts   | 501 ++++++++++++
+ .../services/formatListCoordination.test.ts   | 488 ++++++++++++
+ .../src/services/remote-desktop.service.ts    | 116 ++-
+ 12 files changed, 2713 insertions(+), 210 deletions(-)
  create mode 100644 web-client/iron-remote-desktop/src/services/format-list-coordinator.ts
  create mode 100644 web-client/iron-remote-desktop/src/services/formatListCoordination.test.ts
 
+diff --git a/crates/ironrdp-web/src/clipboard.rs b/crates/ironrdp-web/src/clipboard.rs
+index 024f3a52..c607023f 100644
+--- a/crates/ironrdp-web/src/clipboard.rs
++++ b/crates/ironrdp-web/src/clipboard.rs
+@@ -12,6 +12,8 @@
+ //! will be requested, and when pasting into WordPad, "text/html" will be requested.
+ 
+ use std::collections::{HashMap, VecDeque};
++use std::sync::Arc;
++use std::sync::atomic::{AtomicU64, Ordering};
+ 
+ use futures_channel::mpsc;
+ use iron_remote_desktop::ClipboardData as _;
+@@ -149,6 +151,8 @@ pub(crate) enum WasmClipboardBackendMessage {
+         size: u32,
+         /// Optional clipboard data ID from LockClipData PDU
+         data_id: Option<u32>,
++        /// Outbound local file offer ID active (or locked under `data_id`) when Cliprdr validated this request.
++        offer_id: Option<u64>,
+     },
+     /// [MS-RDPECLIP] 2.2.5.3.2 Remote sends file contents to client (download).
+     ///
+@@ -169,6 +173,7 @@ pub(crate) enum WasmClipboardBackendMessage {
+     /// Clipboard remains locked until UnlockClipData PDU received.
+     Lock {
+         data_id: LockDataId,
++        offer_id: Option<u64>,
+     },
+     /// [MS-RDPECLIP] 2.2.4.2 Remote unlocked their clipboard.
+     ///
+@@ -226,6 +231,7 @@ pub(crate) enum WasmClipboardBackendMessage {
+     /// Sends FormatList with FileGroupDescriptorW containing file metadata.
+     InitiateFileCopy {
+         files: Vec<FileMetadata>,
++        offer_id: Option<u64>,
+     },
+ }
+ 
+@@ -257,6 +263,7 @@ pub(crate) struct WasmClipboard {
+ 
+     proxy: WasmClipboardMessageProxy,
+     js_callbacks: JsClipboardCallbacks,
++    active_local_file_offer: Arc<AtomicU64>,
+ }
+ 
+ /// Callbacks, required to interact with JS code from within the backend.
+@@ -281,6 +288,7 @@ impl WasmClipboard {
+             remote_clipboard: ClipboardData::new(),
+             proxy: message_proxy,
+             js_callbacks,
++            active_local_file_offer: Arc::new(AtomicU64::new(0)),
+ 
+             current_remote_offer_id: 0,
+             last_notified_remote_offer_id: 0,
+@@ -295,9 +303,16 @@ impl WasmClipboard {
+     pub(crate) fn backend(&self) -> WasmClipboardBackend {
+         WasmClipboardBackend {
+             proxy: self.proxy.clone(),
++            active_local_file_offer: Arc::clone(&self.active_local_file_offer),
++            locked_local_file_offers: HashMap::new(),
+         }
+     }
+ 
++    /// Updates the active local file offer generation (0 when no local file list is active).
++    pub(crate) fn set_active_local_file_offer(&self, offer_id: u64) {
++        self.active_local_file_offer.store(offer_id, Ordering::Relaxed);
++    }
++
+     fn handle_local_clipboard_changed(
+         &mut self,
+         clipboard_data: ClipboardData,
+@@ -847,6 +862,7 @@ impl WasmClipboard {
+                 position,
+                 size,
+                 data_id,
++                offer_id,
+             } => {
+                 if let Some(callback) = self.js_callbacks.on_file_contents_request.as_ref() {
+                     let js_request = js_sys::Object::new();
+@@ -889,6 +905,19 @@ impl WasmClipboard {
+                             error!(error = ?e, field = "dataId", stream_id, "Failed to set JS file contents request property");
+                         }
+                     }
++                    // offer_id is optional - only set when known for the active or locked local file offer
++                    if let Some(id) = offer_id {
++                        #[expect(
++                            clippy::as_conversions,
++                            clippy::cast_precision_loss,
++                            reason = "monotonic upload offer IDs stay well below 2^53 within a session"
++                        )]
++                        if let Err(e) =
++                            js_sys::Reflect::set(&js_request, &"offerId".into(), &JsValue::from_f64(id as f64))
++                        {
++                            error!(error = ?e, field = "offerId", stream_id, "Failed to set JS file contents request property");
++                        }
++                    }
+                     if let Err(e) = callback.call1(&JsValue::NULL, &js_request) {
+                         error!(error = ?e, stream_id, "Failed to call JS file contents request callback");
+                         return Ok(());
+@@ -936,9 +965,18 @@ impl WasmClipboard {
+                     );
+                 }
+             }
+-            WasmClipboardBackendMessage::Lock { data_id } => {
++            WasmClipboardBackendMessage::Lock { data_id, offer_id } => {
+                 if let Some(callback) = self.js_callbacks.on_lock.as_ref() {
+-                    if let Err(e) = callback.call1(&JsValue::NULL, &JsValue::from_f64(f64::from(data_id.0))) {
++                    let offer_id_js = match offer_id {
++                        #[expect(
++                            clippy::as_conversions,
++                            clippy::cast_precision_loss,
++                            reason = "monotonic upload offer IDs stay well below 2^53 within a session"
++                        )]
++                        Some(id) => JsValue::from_f64(id as f64),
++                        None => JsValue::UNDEFINED,
++                    };
++                    if let Err(e) = callback.call2(&JsValue::NULL, &JsValue::from_f64(f64::from(data_id.0)), &offer_id_js) {
+                         error!(error = ?e, data_id = data_id.0, "Failed to call JS lock callback");
+                         return Ok(());
+                     }
+@@ -1005,12 +1043,21 @@ impl WasmClipboard {
+ #[derive(Debug)]
+ pub(crate) struct WasmClipboardBackend {
+     proxy: WasmClipboardMessageProxy,
++    active_local_file_offer: Arc<AtomicU64>,
++    locked_local_file_offers: HashMap<u32, u64>,
+ }
+ 
+ impl WasmClipboardBackend {
+     fn send_event(&self, event: WasmClipboardBackendMessage) {
+         self.proxy.send_backend_message(event);
+     }
++
++    fn current_local_file_offer(&self) -> Option<u64> {
++        match self.active_local_file_offer.load(Ordering::Relaxed) {
++            0 => None,
++            id => Some(id),
++        }
++    }
+ }
+ 
+ impl_as_any!(WasmClipboardBackend);
+@@ -1094,6 +1141,10 @@ impl CliprdrBackend for WasmClipboardBackend {
+     }
+ 
+     fn on_file_contents_request(&mut self, request: FileContentsRequest) {
++        let offer_id = match request.data_id {
++            Some(data_id) => self.locked_local_file_offers.get(&data_id).copied(),
++            None => self.current_local_file_offer(),
++        };
+         // Forward file contents request to JS to retrieve file data
+         self.send_event(WasmClipboardBackendMessage::FileContentsRequest {
+             stream_id: request.stream_id,
+@@ -1102,6 +1153,7 @@ impl CliprdrBackend for WasmClipboardBackend {
+             position: request.position,
+             size: request.requested_size,
+             data_id: request.data_id,
++            offer_id,
+         });
+     }
+ 
+@@ -1115,14 +1167,22 @@ impl CliprdrBackend for WasmClipboardBackend {
+     }
+ 
+     fn on_lock(&mut self, data_id: LockDataId) {
+-        self.send_event(WasmClipboardBackendMessage::Lock { data_id });
++        let offer_id = self.current_local_file_offer();
++        if let Some(offer_id) = offer_id {
++            self.locked_local_file_offers.insert(data_id.0, offer_id);
++        }
++        self.send_event(WasmClipboardBackendMessage::Lock { data_id, offer_id });
+     }
+ 
+     fn on_unlock(&mut self, data_id: LockDataId) {
++        self.locked_local_file_offers.remove(&data_id.0);
+         self.send_event(WasmClipboardBackendMessage::Unlock { data_id });
+     }
+ 
+     fn on_format_list_response(&mut self, ok: bool) {
++        if !ok {
++            self.active_local_file_offer.store(0, Ordering::Relaxed);
++        }
+         self.send_event(WasmClipboardBackendMessage::FormatListResponse { ok });
+     }
+ 
+@@ -1670,7 +1730,11 @@ mod tests {
+     #[test]
+     fn test_clipboard_backend_capabilities() {
+         let (proxy, _rx) = create_test_proxy();
+-        let backend = WasmClipboardBackend { proxy };
++        let backend = WasmClipboardBackend {
++            proxy,
++            active_local_file_offer: Arc::new(AtomicU64::new(0)),
++            locked_local_file_offers: HashMap::new(),
++        };
+ 
+         let caps = backend.client_capabilities();
+ 
+@@ -1683,7 +1747,11 @@ mod tests {
+     #[test]
+     fn test_clipboard_backend_as_any() {
+         let (proxy, _rx) = create_test_proxy();
+-        let mut backend = WasmClipboardBackend { proxy };
++        let mut backend = WasmClipboardBackend {
++            proxy,
++            active_local_file_offer: Arc::new(AtomicU64::new(0)),
++            locked_local_file_offers: HashMap::new(),
++        };
+ 
+         // Test AsAny trait implementation
+         let any_ref = backend.as_any();
+@@ -1743,7 +1811,11 @@ mod tests {
+     #[test]
+     fn test_backend_temporary_directory() {
+         let (proxy, _rx) = create_test_proxy();
+-        let backend = WasmClipboardBackend { proxy };
++        let backend = WasmClipboardBackend {
++            proxy,
++            active_local_file_offer: Arc::new(AtomicU64::new(0)),
++            locked_local_file_offers: HashMap::new(),
++        };
+ 
+         let temp_dir = backend.temporary_directory();
+ 
+@@ -2353,4 +2425,146 @@ mod tests {
+         assert!(!needs_empty);
+         assert_eq!(clipboard.last_notified_remote_offer_id, 8);
+     }
++
++    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
++    #[cfg_attr(not(target_arch = "wasm32"), test)]
++    fn file_contents_requests_preserve_offer_and_lock_identity_across_replacement() {
++        use ironrdp::cliprdr::CliprdrClient;
++        use ironrdp::cliprdr::pdu::{
++            Capabilities, ClipboardPdu, ClipboardProtocolVersion, FormatListResponse,
++        };
++        use ironrdp::svc::SvcProcessor as _;
++
++        let (clipboard, mut rx) = inert_clipboard();
++        let mut cliprdr = CliprdrClient::new(Box::new(clipboard.backend()));
++        let caps = ClipboardPdu::Capabilities(Capabilities::new(
++            ClipboardProtocolVersion::V2,
++            ClipboardGeneralCapabilityFlags::USE_LONG_FORMAT_NAMES
++                | ClipboardGeneralCapabilityFlags::STREAM_FILECLIP_ENABLED
++                | ClipboardGeneralCapabilityFlags::CAN_LOCK_CLIPDATA,
++        ));
++        cliprdr.process(&ironrdp::core::encode_vec(&caps).unwrap()).unwrap();
++        cliprdr
++            .process(&ironrdp::core::encode_vec(&ClipboardPdu::MonitorReady).unwrap())
++            .unwrap();
++        cliprdr
++            .process(&ironrdp::core::encode_vec(&ClipboardPdu::FormatListResponse(FormatListResponse::Ok)).unwrap())
++            .unwrap();
++        // Drain initialization events.
++        while rx.try_recv().is_ok() {}
++
++        // Install offer A (offer_id = 1) in Cliprdr.
++        cliprdr.initiate_file_copy(vec![FileDescriptor::new("A.txt")]).unwrap();
++        clipboard.set_active_local_file_offer(1);
++
++        // Remote locks offer A under clipDataId 42, accepts A, and queues an unlocked content request for A.
++        cliprdr
++            .process(&ironrdp::core::encode_vec(&ClipboardPdu::LockData(LockDataId(42))).unwrap())
++            .unwrap();
++        cliprdr
++            .process(&ironrdp::core::encode_vec(&ClipboardPdu::FormatListResponse(FormatListResponse::Ok)).unwrap())
++            .unwrap();
++        let queued_a_req = FileContentsRequest {
++            stream_id: 10,
++            index: 0,
++            flags: FileContentsFlags::RANGE,
++            position: 0,
++            requested_size: 9,
++            data_id: None,
++        };
++        cliprdr
++            .process(&ironrdp::core::encode_vec(&ClipboardPdu::FileContentsRequest(queued_a_req)).unwrap())
++            .unwrap();
++
++        // Now install replacement offer B (offer_id = 2) before draining A's queued backend events.
++        cliprdr.initiate_file_copy(vec![FileDescriptor::new("B.txt")]).unwrap();
++        clipboard.set_active_local_file_offer(2);
++
++        // Remote later requests A's still-locked dataId 42 AND B's unlocked index 0.
++        let locked_a_req = FileContentsRequest {
++            stream_id: 11,
++            index: 0,
++            flags: FileContentsFlags::RANGE,
++            position: 0,
++            requested_size: 9,
++            data_id: Some(42),
++        };
++        cliprdr
++            .process(&ironrdp::core::encode_vec(&ClipboardPdu::FileContentsRequest(locked_a_req)).unwrap())
++            .unwrap();
++        let b_req = FileContentsRequest {
++            stream_id: 12,
++            index: 0,
++            flags: FileContentsFlags::RANGE,
++            position: 0,
++            requested_size: 13,
++            data_id: None,
++        };
++        cliprdr
++            .process(&ironrdp::core::encode_vec(&ClipboardPdu::FileContentsRequest(b_req)).unwrap())
++            .unwrap();
++        cliprdr
++            .process(&ironrdp::core::encode_vec(&ClipboardPdu::UnlockData(LockDataId(42))).unwrap())
++            .unwrap();
++
++        // Verify exact event correlation in FIFO order:
++        match rx.try_recv() {
++            Ok(RdpInputEvent::ClipboardBackend(WasmClipboardBackendMessage::Lock { data_id, offer_id })) => {
++                assert_eq!(data_id, LockDataId(42));
++                assert_eq!(offer_id, Some(1));
++            }
++            other => panic!("Expected Lock(42, Some(1)), got: {other:?}"),
++        }
++        match rx.try_recv() {
++            Ok(RdpInputEvent::ClipboardBackend(WasmClipboardBackendMessage::FormatListResponse { ok })) => {
++                assert!(ok);
++            }
++            other => panic!("Expected FormatListResponse(true), got: {other:?}"),
++        }
++        match rx.try_recv() {
++            Ok(RdpInputEvent::ClipboardBackend(WasmClipboardBackendMessage::FileContentsRequest {
++                stream_id,
++                data_id,
++                offer_id,
++                ..
++            })) => {
++                assert_eq!(stream_id, 10);
++                assert_eq!(data_id, None);
++                assert_eq!(offer_id, Some(1), "queued request for A must keep offer_id 1");
++            }
++            other => panic!("Expected FileContentsRequest(10) for A, got: {other:?}"),
++        }
++        match rx.try_recv() {
++            Ok(RdpInputEvent::ClipboardBackend(WasmClipboardBackendMessage::FileContentsRequest {
++                stream_id,
++                data_id,
++                offer_id,
++                ..
++            })) => {
++                assert_eq!(stream_id, 11);
++                assert_eq!(data_id, Some(42));
++                assert_eq!(offer_id, Some(1), "locked request under dataId 42 must keep offer_id 1 after B");
++            }
++            other => panic!("Expected locked FileContentsRequest(11) for A, got: {other:?}"),
++        }
++        match rx.try_recv() {
++            Ok(RdpInputEvent::ClipboardBackend(WasmClipboardBackendMessage::FileContentsRequest {
++                stream_id,
++                data_id,
++                offer_id,
++                ..
++            })) => {
++                assert_eq!(stream_id, 12);
++                assert_eq!(data_id, None);
++                assert_eq!(offer_id, Some(2), "unlocked request after B must carry offer_id 2");
++            }
++            other => panic!("Expected FileContentsRequest(12) for B, got: {other:?}"),
++        }
++        match rx.try_recv() {
++            Ok(RdpInputEvent::ClipboardBackend(WasmClipboardBackendMessage::Unlock { data_id })) => {
++                assert_eq!(data_id, LockDataId(42));
++            }
++            other => panic!("Expected Unlock(42), got: {other:?}"),
++        }
++    }
+ }
 diff --git a/crates/ironrdp-web/src/session.rs b/crates/ironrdp-web/src/session.rs
-index dc64a968..ea735be1 100644
+index e54a1840..f77f2e9b 100644
 --- a/crates/ironrdp-web/src/session.rs
 +++ b/crates/ironrdp-web/src/session.rs
-@@ -101,6 +101,7 @@ struct SessionBuilderInner {
+@@ -102,6 +102,7 @@ struct SessionBuilderInner {
      unlock_callback: Option<js_sys::Function>,
      locks_expired_callback: Option<js_sys::Function>,
      format_list_response_callback: Option<js_sys::Function>,
@@ -34,7 +409,7 @@ index dc64a968..ea735be1 100644
  
      // Setting printer stream callbacks activates the virtual printer.
      invalid_print_job_stream_callbacks: bool,
-@@ -170,6 +171,7 @@ impl Default for SessionBuilderInner {
+@@ -172,6 +173,7 @@ impl Default for SessionBuilderInner {
              unlock_callback: None,
              locks_expired_callback: None,
              format_list_response_callback: None,
@@ -42,9 +417,9 @@ index dc64a968..ea735be1 100644
  
              invalid_print_job_stream_callbacks: false,
              print_job_stream_callbacks: None,
-@@ -501,6 +503,9 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
-             |format_list_response_callback: JsValue| {
-                 self.0.borrow_mut().format_list_response_callback = format_list_response_callback.dyn_into::<js_sys::Function>().ok();
+@@ -506,6 +508,9 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
+             |remote_clipboard_offer_callback: JsValue| {
+                 self.0.borrow_mut().remote_clipboard_offer_callback = remote_clipboard_offer_callback.dyn_into::<js_sys::Function>().ok();
              };
 +            |file_copy_failed_callback: JsValue| {
 +                self.0.borrow_mut().file_copy_failed_callback = file_copy_failed_callback.dyn_into::<js_sys::Function>().ok();
@@ -52,7 +427,7 @@ index dc64a968..ea735be1 100644
              |print_job_stream_callbacks: JsValue| {
                  let mut inner = self.0.borrow_mut();
                  match parse_print_job_stream_callbacks(print_job_stream_callbacks) {
-@@ -584,6 +589,7 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
+@@ -590,6 +595,7 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
              unlock_callback,
              locks_expired_callback,
              format_list_response_callback,
@@ -60,7 +435,7 @@ index dc64a968..ea735be1 100644
              invalid_print_job_stream_callbacks,
              print_job_stream_callbacks,
              printer_name,
-@@ -631,6 +637,7 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
+@@ -638,6 +644,7 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
              unlock_callback = inner.unlock_callback.clone();
              locks_expired_callback = inner.locks_expired_callback.clone();
              format_list_response_callback = inner.format_list_response_callback.clone();
@@ -68,7 +443,7 @@ index dc64a968..ea735be1 100644
              invalid_print_job_stream_callbacks = inner.invalid_print_job_stream_callbacks;
              print_job_stream_callbacks = inner.print_job_stream_callbacks.clone();
              printer_name = inner.printer_name.clone();
-@@ -927,6 +934,7 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
+@@ -935,6 +942,7 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
              camera,
              monitor_layout_callback,
              drive_request_callback,
@@ -76,7 +451,7 @@ index dc64a968..ea735be1 100644
              h264_decoder,
              held_layout,
  
-@@ -1109,6 +1117,7 @@ pub(crate) struct Session {
+@@ -1117,6 +1125,7 @@ pub(crate) struct Session {
      camera: Option<crate::camera::CameraSink>,
      monitor_layout_callback: Option<js_sys::Function>,
      drive_request_callback: Option<js_sys::Function>,
@@ -84,10 +459,42 @@ index dc64a968..ea735be1 100644
      h264_decoder: Option<JsValue>,
      /// A resize asked for before Display Control was ready, which the channel sends once it is.
      held_layout: HeldLayout,
-@@ -1421,34 +1430,36 @@ impl iron_remote_desktop::Session for Session {
+@@ -1319,14 +1328,22 @@ impl iron_remote_desktop::Session for Session {
+                         RdpInputEvent::Cliprdr(message) => {
+                             if let Some(cliprdr) = active_stage.get_svc_processor_mut::<CliprdrClient>() {
+                                 if let Some(svc_messages) = match message {
+-                                    ClipboardMessage::SendInitiateCopy(formats) => Some(
+-                                        cliprdr.initiate_copy(&formats)
+-                                            .context("cliprdr initiate copy")?
+-                                    ),
+-                                    ClipboardMessage::SendInitiateFileCopy(files) => Some(
+-                                        cliprdr.initiate_file_copy(files)
+-                                            .context("cliprdr initiate file copy")?
+-                                    ),
++                                    ClipboardMessage::SendInitiateCopy(formats) => {
++                                        let msgs = cliprdr.initiate_copy(&formats)
++                                            .context("cliprdr initiate copy")?;
++                                        if let Some(clipboard) = &clipboard {
++                                            clipboard.set_active_local_file_offer(0);
++                                        }
++                                        Some(msgs)
++                                    }
++                                    ClipboardMessage::SendInitiateFileCopy(files) => {
++                                        let msgs = cliprdr.initiate_file_copy(files)
++                                            .context("cliprdr initiate file copy")?;
++                                        if let Some(clipboard) = &clipboard {
++                                            clipboard.set_active_local_file_offer(0);
++                                        }
++                                        Some(msgs)
++                                    }
+                                     ClipboardMessage::SendFormatData(response) => Some(
+                                         cliprdr.submit_format_data(response)
+                                             .context("cliprdr submit format data")?
+@@ -1428,35 +1445,49 @@ impl iron_remote_desktop::Session for Session {
+                                         Vec::new()
                                      }
                                  }
-                                 WasmClipboardBackendMessage::InitiateFileCopy { files } => {
+-                                WasmClipboardBackendMessage::InitiateFileCopy { files } => {
 -                                    if let Some(cliprdr) = active_stage.get_svc_processor_mut::<CliprdrClient>() {
 -                                        // Convert FileMetadata to FileDescriptor using the
 -                                        // validated conversion that checks name length/emptiness
@@ -99,7 +506,17 @@ index dc64a968..ea735be1 100644
 -                                                Err(e) => {
 -                                                    warn!(error = format!("{e:#}"), "Skipping file with invalid metadata");
 -                                                    None
++                                WasmClipboardBackendMessage::InitiateFileCopy { files, offer_id } => {
 +                                    let cliprdr = active_stage.get_svc_processor_mut::<CliprdrClient>();
++                                    let offer_id_js = match offer_id {
++                                        #[expect(
++                                            clippy::as_conversions,
++                                            clippy::cast_precision_loss,
++                                            reason = "monotonic upload offer IDs stay well below 2^53 within a session"
++                                        )]
++                                        Some(id) => JsValue::from_f64(id as f64),
++                                        None => JsValue::UNDEFINED,
++                                    };
 +                                    match try_initiate_file_copy(cliprdr, files) {
 +                                        Ok(svc_messages) => {
 +                                            let frame = active_stage.process_svc_processor_messages(svc_messages)?;
@@ -108,10 +525,15 @@ index dc64a968..ea735be1 100644
 +                                                warn!("{reason}");
 +                                                if let Some(callback) = &self.file_copy_failed_callback {
 +                                                    if let Err(e) =
-+                                                        callback.call1(&JsValue::NULL, &JsValue::from_str(reason))
++                                                        callback.call2(&JsValue::NULL, &JsValue::from_str(reason), &offer_id_js)
 +                                                    {
 +                                                        error!(error = ?e, "Failed to call JS file copy failed callback");
 +                                                    }
++                                                }
++                                                Vec::new()
++                                            } else {
++                                                if let Some(clipboard) = &clipboard {
++                                                    clipboard.set_active_local_file_offer(offer_id.unwrap_or(0));
                                                  }
 -                                            })
 -                                            .collect();
@@ -119,8 +541,6 @@ index dc64a968..ea735be1 100644
 -                                        match cliprdr.initiate_file_copy(file_descriptors) {
 -                                            Ok(svc_messages) => {
 -                                                let frame = active_stage.process_svc_processor_messages(svc_messages)?;
-+                                                Vec::new()
-+                                            } else {
                                                  vec![ActiveStageOutput::ResponseFrame(frame)]
                                              }
 -                                            Err(e) => {
@@ -131,7 +551,7 @@ index dc64a968..ea735be1 100644
 +                                            error!(error = %reason, "Initiate file copy failed");
 +                                            if let Some(callback) = &self.file_copy_failed_callback {
 +                                                if let Err(e) =
-+                                                    callback.call1(&JsValue::NULL, &JsValue::from_str(&reason))
++                                                    callback.call2(&JsValue::NULL, &JsValue::from_str(&reason), &offer_id_js)
 +                                                {
 +                                                    error!(error = ?e, "Failed to call JS file copy failed callback");
 +                                                }
@@ -144,7 +564,49 @@ index dc64a968..ea735be1 100644
                                      }
                                  }
                                  // All other messages are forwarded to clipboard backend
-@@ -3045,6 +3056,30 @@ fn sync_canvas(
+@@ -1954,11 +1985,14 @@ impl iron_remote_desktop::Session for Session {
+                 return Ok(JsValue::NULL);
+             };
+             |initiate_file_copy: JsValue| {
+-                let file_list = parse_file_metadata_array(initiate_file_copy)?;
++                let (file_list, offer_id) = parse_initiate_file_copy_arg(initiate_file_copy)?;
+ 
+                 self.input_events_tx
+                     .unbounded_send(RdpInputEvent::ClipboardBackend(
+-                        WasmClipboardBackendMessage::InitiateFileCopy { files: file_list },
++                        WasmClipboardBackendMessage::InitiateFileCopy {
++                            files: file_list,
++                            offer_id,
++                        },
+                     ))
+                     .context("send initiate file copy")
+                     .map_err(IronError::from)?;
+@@ -2292,6 +2326,24 @@ fn f64_to_i32_saturating_cast(f: f64) -> i32 {
+ 
+ /// Parse a JsValue (expected to be a JS array of file metadata objects)
+ /// into a `Vec<FileMetadata>`.
++fn parse_initiate_file_copy_arg(arg: JsValue) -> Result<(Vec<FileMetadata>, Option<u64>), IronError> {
++    if js_sys::Array::is_array(&arg) {
++        return Ok((parse_file_metadata_array(arg)?, None));
++    }
++    let obj = into_object(arg)?;
++    let files_val = js_sys::Reflect::get(&obj, &JsValue::from_str("files"))
++        .map_err(|e| IronError::from(anyhow::anyhow!("get property `files`: {e:?}")))?;
++    let files = parse_file_metadata_array(files_val)?;
++    let offer_id_val = js_sys::Reflect::get(&obj, &JsValue::from_str("offer_id"))
++        .map_err(|e| IronError::from(anyhow::anyhow!("get property `offer_id`: {e:?}")))?;
++    let offer_id = if offer_id_val.is_undefined() || offer_id_val.is_null() {
++        None
++    } else {
++        Some(get_u64(&obj, "offer_id")?)
++    };
++    Ok((files, offer_id))
++}
++
+ fn parse_file_metadata_array(files: JsValue) -> Result<Vec<FileMetadata>, IronError> {
+     let js_array = js_sys::Array::from(&files);
+     #[expect(
+@@ -3053,6 +3105,30 @@ fn sync_canvas(
      Ok(())
  }
  
@@ -175,7 +637,25 @@ index dc64a968..ea735be1 100644
  #[cfg(test)]
  mod tests {
      use futures_util::io::Cursor;
-@@ -4069,6 +4104,116 @@ mod tests {
+@@ -4057,14 +4133,16 @@ mod tests {
+         ];
+ 
+         tx.unbounded_send(RdpInputEvent::ClipboardBackend(
+-            WasmClipboardBackendMessage::InitiateFileCopy { files },
++            WasmClipboardBackendMessage::InitiateFileCopy { files, offer_id: Some(1) },
+         ))
+         .unwrap();
+ 
+         match rx.try_recv() {
+             Ok(RdpInputEvent::ClipboardBackend(WasmClipboardBackendMessage::InitiateFileCopy {
+                 files: received_files,
++                offer_id,
+             })) => {
++                assert_eq!(offer_id, Some(1));
+                 assert_eq!(received_files.len(), 2);
+                 assert_eq!(received_files[0].name, "file1.txt");
+                 assert_eq!(received_files[0].path, None);
+@@ -4077,6 +4155,116 @@ mod tests {
          }
      }
  
@@ -292,19 +772,88 @@ index dc64a968..ea735be1 100644
      #[test]
      fn test_large_position_value_marshalling() {
          let (tx, mut rx) = create_test_input_channel();
+@@ -4120,13 +4308,14 @@ mod tests {
+         }];
+ 
+         tx.unbounded_send(RdpInputEvent::ClipboardBackend(
+-            WasmClipboardBackendMessage::InitiateFileCopy { files },
++            WasmClipboardBackendMessage::InitiateFileCopy { files, offer_id: None },
+         ))
+         .unwrap();
+ 
+         match rx.try_recv() {
+             Ok(RdpInputEvent::ClipboardBackend(WasmClipboardBackendMessage::InitiateFileCopy {
+                 files: received_files,
++                ..
+             })) => {
+                 assert_eq!(received_files[0].size, 0);
+             }
+@@ -4147,13 +4336,14 @@ mod tests {
+         }];
+ 
+         tx.unbounded_send(RdpInputEvent::ClipboardBackend(
+-            WasmClipboardBackendMessage::InitiateFileCopy { files },
++            WasmClipboardBackendMessage::InitiateFileCopy { files, offer_id: None },
+         ))
+         .unwrap();
+ 
+         match rx.try_recv() {
+             Ok(RdpInputEvent::ClipboardBackend(WasmClipboardBackendMessage::InitiateFileCopy {
+                 files: received_files,
++                ..
+             })) => {
+                 assert_eq!(received_files[0].name, "test file (1) [copy].txt");
+             }
+@@ -4168,13 +4358,14 @@ mod tests {
+         let files: Vec<FileMetadata> = vec![];
+ 
+         tx.unbounded_send(RdpInputEvent::ClipboardBackend(
+-            WasmClipboardBackendMessage::InitiateFileCopy { files },
++            WasmClipboardBackendMessage::InitiateFileCopy { files, offer_id: None },
+         ))
+         .unwrap();
+ 
+         match rx.try_recv() {
+             Ok(RdpInputEvent::ClipboardBackend(WasmClipboardBackendMessage::InitiateFileCopy {
+                 files: received_files,
++                ..
+             })) => {
+                 assert!(received_files.is_empty());
+             }
+diff --git a/web-client/iron-remote-desktop-rdp/src/FileTransfer.ts b/web-client/iron-remote-desktop-rdp/src/FileTransfer.ts
+index f66748c7..ae54ad2d 100644
+--- a/web-client/iron-remote-desktop-rdp/src/FileTransfer.ts
++++ b/web-client/iron-remote-desktop-rdp/src/FileTransfer.ts
+@@ -62,6 +62,8 @@ export interface FileContentsRequest {
+     size: number;
+     /** Optional clipboard lock ID from LockClipData PDU */
+     dataId?: number;
++    /** Optional outbound file-offer generation recorded by the WASM session when validating the request */
++    offerId?: number;
+ }
+ 
+ /**
 diff --git a/web-client/iron-remote-desktop-rdp/src/RdpFileTransferProvider.test.ts b/web-client/iron-remote-desktop-rdp/src/RdpFileTransferProvider.test.ts
-index a3e70457..9153aac4 100644
+index a3e70457..8386f7e8 100644
 --- a/web-client/iron-remote-desktop-rdp/src/RdpFileTransferProvider.test.ts
 +++ b/web-client/iron-remote-desktop-rdp/src/RdpFileTransferProvider.test.ts
-@@ -12,6 +12,7 @@ vi.mock('./extensions', () => ({
+@@ -12,9 +12,14 @@ vi.mock('./extensions', () => ({
      unlockCallback: (cb: unknown) => ({ ident: 'unlock_callback', value: cb }),
      locksExpiredCallback: (cb: unknown) => ({ ident: 'locks_expired_callback', value: cb }),
      formatListResponseCallback: (cb: unknown) => ({ ident: 'format_list_response_callback', value: cb }),
 +    fileCopyFailedCallback: (cb: unknown) => ({ ident: 'file_copy_failed_callback', value: cb }),
++    remoteClipboardOfferCallback: (cb: unknown) => ({ ident: 'remote_clipboard_offer_callback', value: cb }),
      requestFileContents: (params: unknown) => ({ ident: 'request_file_contents', value: params }),
      submitFileContents: (params: unknown) => ({ ident: 'submit_file_contents', value: params }),
-     initiateFileCopy: (files: unknown) => ({ ident: 'initiate_file_copy', value: files }),
-@@ -547,6 +548,8 @@ describe('RdpFileTransferProvider', () => {
+-    initiateFileCopy: (files: unknown) => ({ ident: 'initiate_file_copy', value: files }),
++    initiateFileCopy: (files: unknown, offerId?: number) => ({
++        ident: 'initiate_file_copy',
++        value: offerId !== undefined ? { files, offer_id: offerId } : files,
++    }),
+ }));
+ 
+ // Import after mock registration
+@@ -547,6 +552,8 @@ describe('RdpFileTransferProvider', () => {
  
              const files = [new File([], 'empty.txt', { type: 'text/plain' })];
              const { completion } = p.uploadFiles(files);
@@ -313,7 +862,7 @@ index a3e70457..9153aac4 100644
  
              // Remote requests only the size (8 bytes) for the lone empty file.
              // @ts-expect-error - private callback the WASM layer drives
-@@ -715,15 +718,16 @@ describe('RdpFileTransferProvider', () => {
+@@ -715,15 +722,16 @@ describe('RdpFileTransferProvider', () => {
              }
          });
  
@@ -333,7 +882,7 @@ index a3e70457..9153aac4 100644
              s.invokeExtension.mockClear();
              const { completion: secondCompletion } = p.uploadFiles([
                  new File(['more'], 'second.txt', { type: 'text/plain' }),
-@@ -731,7 +735,11 @@ describe('RdpFileTransferProvider', () => {
+@@ -731,7 +739,11 @@ describe('RdpFileTransferProvider', () => {
  
              await expect(firstCompletion).resolves.toBeUndefined();
              expect(p.isUploadInProgress()).toBe(true); // now the second batch
@@ -346,7 +895,7 @@ index a3e70457..9153aac4 100644
  
              p.dispose();
              await expect(secondCompletion).rejects.toThrow('RdpFileTransferProvider disposed');
-@@ -837,6 +845,234 @@ describe('RdpFileTransferProvider', () => {
+@@ -837,6 +849,467 @@ describe('RdpFileTransferProvider', () => {
              expect(eventHandler).toHaveBeenCalledWith(false);
              expect(errorHandler).not.toHaveBeenCalled();
          });
@@ -395,8 +944,11 @@ index a3e70457..9153aac4 100644
 +
 +            fireFormatListResponse(p, true);
 +            expect(s.invokeExtension).toHaveBeenCalledTimes(2);
-+            const sentSecond = s.invokeExtension.mock.calls[1][0] as { value: Array<{ name: string }> };
-+            expect(sentSecond.value.map((f) => f.name)).toEqual(['c.txt']);
++            const sentSecond = s.invokeExtension.mock.calls[1][0] as {
++                value: Array<{ name: string }> | { files: Array<{ name: string }> };
++            };
++            const sentFiles = Array.isArray(sentSecond.value) ? sentSecond.value : sentSecond.value.files;
++            expect(sentFiles.map((f) => f.name)).toEqual(['c.txt']);
 +
 +            fireFormatListResponse(p, true);
 +            expect(await thirdOffer.answered).toBe('accepted');
@@ -578,22 +1130,253 @@ index a3e70457..9153aac4 100644
 +            p.dispose();
 +            await expect(second.completion).rejects.toThrow('RdpFileTransferProvider disposed');
 +        });
++
++        it('serves A bytes for already-queued WASM handoff requests and locked dataId requests after B dispatches', async () => {
++            const { provider: p, session: s } = setupProvider();
++            const submitted: Array<{ stream_id: number; is_error: boolean; data: Uint8Array }> = [];
++            const dispatchedOffers: number[] = [];
++            p.on('upload-dispatched', (_ids, _dropped, offerId) => {
++                if (typeof offerId === 'number') {
++                    dispatchedOffers.push(offerId);
++                }
++            });
++            s.invokeExtension.mockImplementation((ext: { ident: string; value: unknown }) => {
++                if (ext.ident === 'submit_file_contents') {
++                    submitted.push(ext.value as { stream_id: number; is_error: boolean; data: Uint8Array });
++                }
++            });
++
++            const exts = p.getBuilderExtensions() as unknown as Array<{
++                ident: string;
++                value: (...args: unknown[]) => void;
++            }>;
++            const onLock = exts.find((e) => e.ident === 'lock_callback')!.value;
++            const onUnlock = exts.find((e) => e.ident === 'unlock_callback')!.value;
++            const onRequest = exts.find((e) => e.ident === 'file_contents_request_callback')!.value;
++
++            const first = p.uploadFiles([new File(['AAA-first'], 'A.txt', { type: 'text/plain' })]);
++            expect(dispatchedOffers).toHaveLength(1);
++            const offerA = dispatchedOffers[0];
++
++            // Remote acquires lock 42 on A while A is active.
++            onLock(42, offerA);
++
++            // Replacement B queues behind A's unanswered FormatList.
++            const second = p.uploadFiles([new File(['BBBBBB-second'], 'B.txt', { type: 'text/plain' })]);
++            await first.completion;
++
++            // (a) A's FormatListResponse runs BEFORE an already-validated WASM content request for A
++            // reaches JS; flushing B onto WASM must NOT make A's queued request read B's bytes.
++            fireFormatListResponse(p, true);
++            expect(dispatchedOffers).toHaveLength(2);
++            const offerB = dispatchedOffers[1];
++            expect(offerB).not.toBe(offerA);
++
++            onRequest({ streamId: 20, index: 0, flags: 1, position: 0, size: 8, offerId: offerA });
++            onRequest({ streamId: 21, index: 0, flags: 2, position: 0, size: 9, offerId: offerA });
++            await new Promise((r) => setTimeout(r, 20));
++            expect(submitted).toHaveLength(2);
++            const sizeViewA = new DataView(submitted[0].data.buffer, submitted[0].data.byteOffset, 8);
++            expect(Number(sizeViewA.getBigUint64(0, true))).toBe(9);
++            expect(new TextDecoder().decode(submitted[1].data)).toBe('AAA-first');
++
++            // (b) After B's FormatList is accepted, a content request carrying A's lock (dataId: 42)
++            // must still serve A's immutable snapshot and must not complete B.
++            fireFormatListResponse(p, true);
++            onRequest({ streamId: 22, index: 0, flags: 2, position: 0, size: 9, dataId: 42 });
++            await new Promise((r) => setTimeout(r, 20));
++            expect(submitted).toHaveLength(3);
++            expect(submitted[2].is_error).toBe(false);
++            expect(new TextDecoder().decode(submitted[2].data)).toBe('AAA-first');
++            expect(p.isUploadInProgress()).toBe(true);
++
++            // Unlocking lock 42 prunes A's lock binding so a subsequent request for dataId 42 fails
++            // rather than falling back to B's files.
++            onUnlock(42);
++            onRequest({ streamId: 23, index: 0, flags: 2, position: 0, size: 9, dataId: 42 });
++            await new Promise((r) => setTimeout(r, 20));
++            expect(submitted).toHaveLength(4);
++            expect(submitted[3].is_error).toBe(true);
++
++            // Requests for B's own offerId serve B's bytes and complete B.
++            onRequest({ streamId: 24, index: 0, flags: 2, position: 0, size: 13, offerId: offerB });
++            await new Promise((r) => setTimeout(r, 20));
++            expect(submitted).toHaveLength(5);
++            expect(new TextDecoder().decode(submitted[4].data)).toBe('BBBBBB-second');
++            await expect(second.completion).resolves.toBeUndefined();
++            p.dispose();
++        });
++
++        it('activates upload state and watchdog when a subclass overrides sendInitiateFileCopy (FreeRDP adapter)', async () => {
++            vi.useFakeTimers();
++            try {
++                const submitted: Array<{ streamId: number; isError: boolean; data: Uint8Array }> = [];
++                const ipcOffers: FileInfo[][] = [];
++                let dispatched = 0;
++
++                // Mirror FreeRDP's JS subclassing pattern (freeRDPFileProvider(RdpFileTransferProvider, ...)).
++                // @ts-expect-error - subclass overrides private transport hooks just like freeRDPFileProvider
++                class SubclassProvider extends RdpFileTransferProvider {
++                    sendInitiateFileCopy(files: FileInfo[]): void {
++                        ipcOffers.push(files);
++                    }
++                    sendSubmitFileContents(streamId: number, isError: boolean, data: Uint8Array): void {
++                        submitted.push({ streamId, isError, data });
++                    }
++                }
++
++                const p = new SubclassProvider({ storageBackend: 'blob' });
++                p.on('error', () => {});
++                p.on('upload-dispatched', () => {
++                    dispatched++;
++                });
++
++                const upload = p.uploadFiles([new File(['hello'], 'hello.txt', { type: 'text/plain' })]);
++                expect(ipcOffers).toHaveLength(1);
++                expect(dispatched).toBe(1);
++                expect(p.isUploadInProgress()).toBe(true);
++
++                // First FileContentsRequest (SIZE + RANGE) must succeed and serve the actual bytes.
++                // @ts-expect-error - private callback driven by adapter
++                p.handleFileContentsRequest({ streamId: 1, index: 0, flags: 1, position: 0, size: 8 });
++                // @ts-expect-error - private callback driven by adapter
++                p.handleFileContentsRequest({ streamId: 2, index: 0, flags: 2, position: 0, size: 5 });
++                await vi.advanceTimersByTimeAsync(100);
++                await expect(upload.completion).resolves.toBeUndefined();
++
++                expect(submitted).toHaveLength(2);
++                expect(submitted[0].isError).toBe(false);
++                expect(submitted[1].isError).toBe(false);
++                expect(new TextDecoder().decode(submitted[1].data)).toBe('hello');
++
++                // Unused upload still has its 60s watchdog armed and fails cleanly.
++                const unused = p.uploadFiles([new File(['unused'], 'u.txt', { type: 'text/plain' })]);
++                const rejected = expect(unused.completion).rejects.toThrow(/did not request the files in time/i);
++                await vi.advanceTimersByTimeAsync(60_000);
++                await rejected;
++                p.dispose();
++            } finally {
++                vi.useRealTimers();
++            }
++        });
++
++        it('unblocks focused text sync even when remote read or remote-copy teardown disarms upload watchdog before lost FormatListResponse', async () => {
++            vi.useFakeTimers();
++            try {
++                const { OutboundFormatListCoordinator } = await import(
++                    '../../iron-remote-desktop/src/services/format-list-coordinator'
++                );
++
++                // (a) Remote starts reading a drop whose FormatListResponse was lost (disarming pasteAckTimeout).
++                {
++                    const coordinator = new OutboundFormatListCoordinator();
++                    const { provider: p } = setupProvider();
++                    p.setFormatListCoordinator(coordinator);
++                    p.on('error', () => {});
++
++                    const upload = p.uploadFiles([new File(['abcdefgh'], 'drop.txt', { type: 'text/plain' })]);
++                    const rejected = expect(upload.completion).rejects.toThrow();
++                    // Partial read (SIZE only) disarms pasteAckTimeout without completing the batch.
++                    // @ts-expect-error - private callback driven by WASM
++                    p.handleFileContentsRequest({ streamId: 1, index: 0, flags: 1, position: 0, size: 8 });
++
++                    // Focused text queues behind the still-unanswered file offer.
++                    const textSent: string[] = [];
++                    await coordinator.announceClipboard(async () => {
++                        textSent.push('after-read');
++                    }, false);
++                    expect(textSent).toEqual([]);
++
++                    // Independent coordinator reply-slot timeout fires and flushes queued text without stalling.
++                    await vi.advanceTimersByTimeAsync(60_000);
++                    expect(textSent).toEqual(['after-read']);
++                    expect(coordinator.isSynchronized()).toBe(false);
++
++                    // Follow-up focused text goes straight to the wire.
++                    await coordinator.announceClipboard(async () => {
++                        textSent.push('next-text');
++                    }, false);
++                    expect(textSent).toEqual(['after-read', 'next-text']);
++
++                    p.dispose();
++                    await rejected;
++                }
++
++                // (b) Remote file copy tears down a drop whose FormatListResponse was lost (clearing pasteAckTimeout).
++                {
++                    const coordinator = new OutboundFormatListCoordinator();
++                    const { provider: p } = setupProvider();
++                    p.setFormatListCoordinator(coordinator);
++                    p.on('error', () => {});
++
++                    const upload = p.uploadFiles([new File(['drop'], 'drop.txt', { type: 'text/plain' })]);
++                    const rejected = expect(upload.completion).rejects.toThrow(/remote clipboard changed/i);
++
++                    const exts = p.getBuilderExtensions() as unknown as Array<{
++                        ident: string;
++                        value: (...args: unknown[]) => void;
++                    }>;
++                    exts.find((e) => e.ident === 'files_available_callback')!.value([{ name: 'remote.txt', size: 1 }], 9);
++                    await rejected;
++
++                    // Focused text queues while the lost file offer slot is still open, then unblocks on reply timeout.
++                    const textSent: string[] = [];
++                    await coordinator.announceClipboard(async () => {
++                        textSent.push('after-remote-copy');
++                    }, false);
++
++                    await vi.advanceTimersByTimeAsync(60_000);
++                    expect(textSent).toEqual(['after-remote-copy']);
++                    expect(coordinator.isSynchronized()).toBe(false);
++
++                    p.dispose();
++                }
++            } finally {
++                vi.useRealTimers();
++            }
++        });
++
++        it('notifies coordinator remote-clipboard listeners immediately on remote_clipboard_offer_callback', async () => {
++            const { OutboundFormatListCoordinator } = await import(
++                '../../iron-remote-desktop/src/services/format-list-coordinator'
++            );
++            const coordinator = new OutboundFormatListCoordinator();
++            const { provider: p } = setupProvider();
++            p.setFormatListCoordinator(coordinator);
++
++            let notifications = 0;
++            coordinator.onRemoteClipboardChanged(() => {
++                notifications++;
++            });
++
++            const exts = p.getBuilderExtensions() as unknown as Array<{
++                ident: string;
++                value: (...args: unknown[]) => void;
++            }>;
++            const onRemoteOffer = exts.find((e) => e.ident === 'remote_clipboard_offer_callback');
++            expect(onRemoteOffer).toBeDefined();
++
++            onRemoteOffer!.value(11);
++            expect(notifications).toBe(1);
++            p.dispose();
++        });
      });
  
      describe('sanitizeFileName', () => {
 diff --git a/web-client/iron-remote-desktop-rdp/src/RdpFileTransferProvider.ts b/web-client/iron-remote-desktop-rdp/src/RdpFileTransferProvider.ts
-index 6a08162f..ad36d12f 100644
+index 6a08162f..18b39f81 100644
 --- a/web-client/iron-remote-desktop-rdp/src/RdpFileTransferProvider.ts
 +++ b/web-client/iron-remote-desktop-rdp/src/RdpFileTransferProvider.ts
-@@ -9,6 +9,7 @@ import {
+@@ -9,6 +9,8 @@ import {
      unlockCallback,
      locksExpiredCallback,
      formatListResponseCallback,
 +    fileCopyFailedCallback,
++    remoteClipboardOfferCallback,
      requestFileContents,
      submitFileContents,
      initiateFileCopy,
-@@ -16,6 +17,11 @@ import {
+@@ -16,6 +18,11 @@ import {
  import type { FileStorageBackend, FileWriteHandle } from './storage';
  import { detectStorageBackend } from './storage';
  import type { StorageBackendPreference } from './storage';
@@ -605,7 +1388,37 @@ index 6a08162f..ad36d12f 100644
  
  /**
   * Minimal session interface for extension-based file transfer.
-@@ -198,6 +204,10 @@ interface UploadState {
+@@ -172,10 +179,29 @@ interface TransferState {
+     reject: (error: Error) => void;
+ }
+ 
++/**
++ * Immutable file snapshot bound to a single outbound file offer (and any incoming
++ * clipboard locks acquired for it), so replacement offers cannot serve newer bytes
++ * to queued or locked requests belonging to an earlier offer.
++ */
++interface UploadSnapshot {
++    readonly offerId: number;
++    readonly files: readonly (File | null)[];
++    readonly droppedFiles: readonly DroppedFile[];
++    readonly activeReaders: Map<number, FileReader>;
++    readonly readerTimeouts: Map<number, ReturnType<typeof setTimeout>>;
++    /** True once revoked, pruned, or disposed so in-flight reads cannot serve stale bytes. */
++    pruned?: boolean;
++}
++
+ /**
+  * Internal state for tracking file uploads.
+  */
+ interface UploadState {
++    /** Monotonic offer identifier bound to this upload batch and its immutable snapshot. */
++    readonly offerId: number;
++    /** Immutable file snapshot for serving queued or locked requests for this batch. */
++    readonly snapshot: UploadSnapshot;
+     /** File handles indexed by position in the file list.  `null` entries
+      *  represent directory-only entries which carry no data. */
+     files: (File | null)[];
+@@ -198,6 +224,10 @@ interface UploadState {
       *  Skips onUploadStarted/onUploadFinished lifecycle callbacks since the
       *  original upload already completed and monitoring is in the right state. */
      isRePaste?: boolean;
@@ -616,16 +1429,25 @@ index 6a08162f..ad36d12f 100644
  }
  
  type EventHandler<T extends unknown[]> = (...args: T) => void;
-@@ -207,6 +217,8 @@ type EventMap = {
+@@ -207,6 +237,8 @@ type EventMap = {
      'upload-progress': [TransferProgress];
      'download-complete': [FileInfo, Blob, number, number];
      'upload-complete': [File, number, number];
 +    /** Emitted when a fresh upload batch actually dispatches onto the wire. */
-+    'upload-dispatched': [Map<number, number>, DroppedFile[]];
++    'upload-dispatched': [Map<number, number>, DroppedFile[], number];
      /** Emitted when an upload batch begins (both initial paste and re-paste).
       *  Provides the full batch of transferIds and DroppedFile metadata so
       *  listeners can register all transfers eagerly before progress events arrive. */
-@@ -327,7 +339,11 @@ export class RdpFileTransferProvider {
+@@ -315,6 +347,8 @@ export class RdpFileTransferProvider {
+     private static readonly MAX_DIRECTORY_DEPTH = 32;
+     /** Maximum total entries (files + directories) collected from a single drop. */
+     private static readonly MAX_DIRECTORY_ENTRIES = 1000;
++    /** Maximum historical/locked upload snapshots retained simultaneously (matches ironrdp-cliprdr). */
++    private static readonly MAX_LOCKED_FILE_LISTS = 100;
+ 
+     private session?: ExtensionSession;
+     private readonly chunkSize: number;
+@@ -327,7 +361,22 @@ export class RdpFileTransferProvider {
      private storageBackend?: FileStorageBackend;
      private storageBackendReady?: Promise<FileStorageBackend>;
      private activeDownloads: Map<number, TransferState> = new Map();
@@ -634,10 +1456,21 @@ index 6a08162f..ad36d12f 100644
      private uploadState?: UploadState;
 +    private queuedUpload?: UploadState;
 +    private pendingUploadForInit?: UploadState;
++    private nextUploadOfferId = 1;
++    /** Immutable file snapshots keyed by monotonic offerId (kept alive across WASM handoff and while locked). */
++    private uploadSnapshots: Map<number, UploadSnapshot> = new Map();
++    /** Immutable file snapshots keyed by incoming clipboard lock dataId (pruned on Unlock/eviction/dispose). */
++    private lockedUploads: Map<number, UploadSnapshot> = new Map();
++    /** Most recently dispatched upload snapshot (fallback lock target when no explicit offerId is provided). */
++    private currentSnapshot?: UploadSnapshot;
++    /** Retained snapshot from the last completed upload batch for re-paste and lock correlation. */
++    private retainedSnapshot?: UploadSnapshot;
++    /** Highest offerId confirmed active by the WASM session (via FormatListResponse, Lock, or FileContentsRequest). */
++    private confirmedWireOfferId = 0;
      // Upload paste-window watchdog. Armed when we advertise an upload, disarmed on the
      // first FileContentsRequest (the remote pulled the files). Being armed is the single
      // "advertised but not yet pulled" signal: on timeout it resumes monitoring and fails
-@@ -356,6 +372,9 @@ export class RdpFileTransferProvider {
+@@ -356,6 +405,9 @@ export class RdpFileTransferProvider {
      private clipDataId?: number;
      private nextStreamId: number = 1;
      private disposed: boolean = false;
@@ -647,7 +1480,7 @@ index 6a08162f..ad36d12f 100644
  
      constructor(options?: RdpFileTransferProviderOptions) {
          this.chunkSize = options?.chunkSize ?? 65536; // Default: 64KB
-@@ -394,6 +413,34 @@ export class RdpFileTransferProvider {
+@@ -394,6 +446,74 @@ export class RdpFileTransferProvider {
          this.session = session;
      }
  
@@ -679,10 +1512,50 @@ index 6a08162f..ad36d12f 100644
 +        this.resumeUploadMonitoring();
 +    }
 +
++    /**
++     * Resolve the immutable DroppedFile array that should service `request` (matching
++     * `handleFileContentsRequest` resolution by lock `dataId`, then `offerId`, then current upload).
++     * Used by host wrappers (e.g. disk-backed pre-readers) to keep serving tables in lockstep.
++     */
++    getUploadFilesForRequest(request: FileContentsRequest): readonly DroppedFile[] | undefined {
++        if (request.dataId !== undefined) {
++            const locked = this.lockedUploads.get(request.dataId);
++            return locked !== undefined && !locked.pruned ? locked.droppedFiles : undefined;
++        }
++        if (request.offerId !== undefined) {
++            const byOffer = this.uploadSnapshots.get(request.offerId);
++            return byOffer !== undefined && !byOffer.pruned ? byOffer.droppedFiles : undefined;
++        }
++        return this.uploadState?.droppedFiles ?? this.retainedFiles;
++    }
++
++    /** Drop all retained, historical, and locked upload snapshots (e.g. when outbound clipboard permission narrows). */
++    clearUploadSnapshots(): void {
++        const snapshots = new Set<UploadSnapshot>([
++            ...this.uploadSnapshots.values(),
++            ...this.lockedUploads.values(),
++        ]);
++        if (this.currentSnapshot !== undefined) {
++            snapshots.add(this.currentSnapshot);
++        }
++        if (this.retainedSnapshot !== undefined) {
++            snapshots.add(this.retainedSnapshot);
++        }
++        for (const snapshot of snapshots) {
++            this.abortSnapshotReads(snapshot);
++            snapshot.pruned = true;
++        }
++        this.uploadSnapshots.clear();
++        this.lockedUploads.clear();
++        this.currentSnapshot = undefined;
++        this.retainedSnapshot = undefined;
++        this.retainedFiles = undefined;
++    }
++
      private ensureSession(): ExtensionSession {
          if (this.session === undefined) {
              throw new Error('RdpFileTransferProvider: Session not available. Ensure connect() has been called.');
-@@ -461,7 +508,60 @@ export class RdpFileTransferProvider {
+@@ -461,7 +581,69 @@ export class RdpFileTransferProvider {
      }
  
      private sendInitiateFileCopy(files: FileInfo[]): void {
@@ -695,7 +1568,7 @@ index 6a08162f..ad36d12f 100644
 +                if (this.session !== session) {
 +                    throw new Error('RdpFileTransferProvider: Session changed before file upload could be sent.');
 +                }
-+                session.invokeExtension(initiateFileCopy(files));
++                session.invokeExtension(initiateFileCopy(files, state?.offerId));
 +                dispatched = true;
 +                if (state !== undefined) {
 +                    this.activateUploadState(state);
@@ -730,29 +1603,44 @@ index 6a08162f..ad36d12f 100644
 +        }
 +        const prev = this.uploadState;
 +        if (prev !== undefined && prev !== state) {
-+            this.abortInFlightReads(prev);
++            if (state.offer === undefined) {
++                // Direct-dispatch subclasses (such as FreeRDP's IPC adapter) already failed prior
++                // requests synchronously before sending the new offer, so prior reads can stop now.
++                this.abortSnapshotReads(prev.snapshot);
++                this.pruneSnapshot(prev.snapshot);
++            }
 +            if (!prev.superseded) {
 +                prev.superseded = true;
 +                prev.resolve();
 +            }
 +        }
 +        this.retainedFiles = undefined;
++        this.retainedSnapshot = undefined;
++        this.uploadSnapshots.set(state.offerId, state.snapshot);
++        this.currentSnapshot = state.snapshot;
 +        this.uploadState = state;
-+        this.emit('upload-dispatched', state.transferIds, state.droppedFiles);
++        this.enforceSnapshotCap();
++        this.emit('upload-dispatched', state.transferIds, state.droppedFiles, state.offerId);
 +        this.emit('upload-batch-started', state.transferIds, state.droppedFiles);
 +        this.armPasteAckWatchdog();
      }
  
      /**
-@@ -479,6 +579,7 @@ export class RdpFileTransferProvider {
+@@ -475,10 +657,12 @@ export class RdpFileTransferProvider {
+             ),
+             fileContentsRequestCallback((req: FileContentsRequest) => this.handleFileContentsRequest(req)),
+             fileContentsResponseCallback((resp: FileContentsResponse) => this.handleFileContentsResponse(resp)),
+-            lockCallback((id: number) => this.handleLock(id)),
++            lockCallback((id: number, offerId?: number) => this.handleLock(id, offerId)),
              unlockCallback((id: number) => this.handleUnlock(id)),
              locksExpiredCallback((ids: Uint32Array) => this.handleLocksExpired(ids)),
              formatListResponseCallback((ok: boolean) => this.handleFormatListResponse(ok)),
-+            fileCopyFailedCallback((reason: string) => this.handleFileCopyFailed(reason)),
++            fileCopyFailedCallback((reason: string, offerId?: number) => this.handleFileCopyFailed(reason, offerId)),
++            remoteClipboardOfferCallback(() => this.handleRemoteClipboardOffer()),
          ];
      }
  
-@@ -715,15 +816,16 @@ export class RdpFileTransferProvider {
+@@ -715,15 +899,16 @@ export class RdpFileTransferProvider {
       * ```
       */
      uploadFiles(files: File[] | DroppedFile[]): UploadHandle {
@@ -776,17 +1664,38 @@ index 6a08162f..ad36d12f 100644
          // Normalize: accept both plain File[] (backward compat) and DroppedFile[]
          const dropped: DroppedFile[] = RdpFileTransferProvider.normalizeToDroppedFiles(files);
  
-@@ -753,8 +855,7 @@ export class RdpFileTransferProvider {
+@@ -753,38 +938,59 @@ export class RdpFileTransferProvider {
  
          // Create completion promise
          const completion = new Promise<void>((resolve, reject) => {
 -            // Store upload state with completion tracking
 -            this.uploadState = {
++            const offerId = this.nextUploadOfferId++;
++            const activeReaders = new Map<number, FileReader>();
++            const readerTimeouts = new Map<number, ReturnType<typeof setTimeout>>();
++            const snapshot: UploadSnapshot = {
++                offerId,
++                files: fileHandles,
++                droppedFiles: dropped,
++                activeReaders,
++                readerTimeouts,
++            };
 +            const nextState: UploadState = {
++                offerId,
++                snapshot,
                  files: fileHandles,
                  droppedFiles: dropped,
                  failedFiles: new Set(),
-@@ -769,22 +870,26 @@ export class RdpFileTransferProvider {
+                 expectedFileCount: fileCount,
+                 completedFiles: new Set(),
+                 bytesServed: new Map(),
+-                activeReaders: new Map(),
+-                readerTimeouts: new Map(),
++                activeReaders,
++                readerTimeouts,
+                 transferIds,
+                 resolve,
+                 reject,
              };
  
              // Suppress clipboard monitoring so the 100ms polling loop cannot clobber our
@@ -805,6 +1714,12 @@ index 6a08162f..ad36d12f 100644
              try {
                  this.sendInitiateFileCopy(fileInfos);
 -                this.emit('upload-batch-started', transferIds, dropped);
++                // Subclasses (such as FreeRDP's IPC adapter) override sendInitiateFileCopy() to
++                // dispatch directly without using the coordinator. Activate nextState here whenever
++                // sendInitiateFileCopy() succeeded without activating or queuing it itself.
++                if (this.uploadState !== nextState && this.queuedUpload !== nextState) {
++                    this.activateUploadState(nextState);
++                }
              } catch (error) {
 -                // Immediate failure: resume monitoring now and clear state so the
 -                // next upload is not blocked.
@@ -824,7 +1739,7 @@ index 6a08162f..ad36d12f 100644
                  const err: FileTransferError = {
                      message: 'Failed to initiate file upload',
                      direction: 'upload',
-@@ -793,22 +898,18 @@ export class RdpFileTransferProvider {
+@@ -793,22 +999,18 @@ export class RdpFileTransferProvider {
                  this.emit('error', err);
                  reject(new Error(err.message, { cause: error }));
                  return;
@@ -851,7 +1766,7 @@ index 6a08162f..ad36d12f 100644
      }
  
      /** Suppress clipboard monitoring for an upload's paste window. Idempotent: a supersede keeps
-@@ -849,10 +950,19 @@ export class RdpFileTransferProvider {
+@@ -849,10 +1051,19 @@ export class RdpFileTransferProvider {
          this.clearUploadInactivityWatchdog();
          this.pasteAckTimeout = setTimeout(() => {
              this.pasteAckTimeout = undefined;
@@ -873,18 +1788,28 @@ index 6a08162f..ad36d12f 100644
                  this.failPendingUpload('The remote did not request the files in time, so the paste was not completed');
              } else {
                  this.resumeUploadMonitoring();
-@@ -901,7 +1011,9 @@ export class RdpFileTransferProvider {
+@@ -900,8 +1111,18 @@ export class RdpFileTransferProvider {
+      * Called on every FileContentsRequest; only the first disarms/resumes. Every request
       * also (re)arms the inactivity watchdog so a stall after pulling began is recovered.
       */
-     private acknowledgePaste(): void {
+-    private acknowledgePaste(): void {
 -        if (this.pasteAckTimeout !== undefined) {
++    private acknowledgePaste(request?: FileContentsRequest): void {
 +        const state = this.uploadState;
++        if (request !== undefined && (request.dataId !== undefined || request.offerId !== undefined)) {
++            const target = this.peekUploadSnapshot(request);
++            if (state === undefined || target !== state.snapshot) {
++                // Historical or locked read for an earlier offer must not disarm or complete
++                // the newer active upload's paste window.
++                return;
++            }
++        }
 +        const holdingForReplacement = this.queuedUpload !== undefined || state?.superseded === true;
 +        if (!holdingForReplacement && this.pasteAckTimeout !== undefined) {
              this.clearPasteAckWatchdog();
              this.resumeUploadMonitoring();
          }
-@@ -912,13 +1024,14 @@ export class RdpFileTransferProvider {
+@@ -912,29 +1133,138 @@ export class RdpFileTransferProvider {
          // The remote acknowledging the paste is the only completion signal a data-less batch can
          // get, so finish it now. (Mirrors the 0-byte file SIZE-path completion; here there are no
          // counted files at all.) Re-pastes are left alone, like the watchdog itself.
@@ -901,7 +1826,138 @@ index 6a08162f..ad36d12f 100644
      }
  
      /**
-@@ -943,21 +1056,35 @@ export class RdpFileTransferProvider {
+-     * Abort any in-flight chunk reads for a batch and clear their timeouts. Without this, a read
++     * Abort any in-flight chunk reads for a snapshot and clear their timeouts. Without this, a read
+      * still running when the batch is torn down keeps its FileReader and a 60s reader-timeout
+-     * alive. Shared by every upload teardown path (fail, supersede, dispose).
++     * alive. Shared by every upload teardown path (fail, supersede, prune, dispose).
+      */
+-    private abortInFlightReads(state: UploadState): void {
+-        for (const timeout of state.readerTimeouts.values()) {
++    private abortSnapshotReads(snapshot: UploadSnapshot): void {
++        for (const timeout of snapshot.readerTimeouts.values()) {
+             clearTimeout(timeout);
+         }
+-        state.readerTimeouts.clear();
+-        for (const reader of state.activeReaders.values()) {
++        snapshot.readerTimeouts.clear();
++        for (const reader of snapshot.activeReaders.values()) {
+             reader.abort();
+         }
+-        state.activeReaders.clear();
++        snapshot.activeReaders.clear();
++    }
++
++    private abortInFlightReads(state: UploadState): void {
++        this.abortSnapshotReads(state.snapshot);
++    }
++
++    private isSnapshotLocked(snapshot: UploadSnapshot): boolean {
++        for (const locked of this.lockedUploads.values()) {
++            if (locked === snapshot) {
++                return true;
++            }
++        }
++        return false;
++    }
++
++    private pruneSnapshot(snapshot: UploadSnapshot): void {
++        if (this.uploadSnapshots.get(snapshot.offerId) === snapshot) {
++            this.uploadSnapshots.delete(snapshot.offerId);
++        }
++        if (this.currentSnapshot === snapshot) {
++            this.currentSnapshot = undefined;
++        }
++        if (this.retainedSnapshot === snapshot) {
++            this.retainedSnapshot = undefined;
++        }
++        snapshot.pruned = true;
++    }
++
++    private pruneSnapshotIfUnused(snapshot: UploadSnapshot): void {
++        if (
++            this.uploadState?.snapshot === snapshot ||
++            this.currentSnapshot === snapshot ||
++            this.retainedSnapshot === snapshot ||
++            snapshot.activeReaders.size > 0 ||
++            this.isSnapshotLocked(snapshot)
++        ) {
++            return;
++        }
++        if (snapshot.offerId < this.confirmedWireOfferId || this.uploadState?.offer === undefined) {
++            this.pruneSnapshot(snapshot);
++        }
++    }
++
++    private pruneSupersededSnapshots(confirmedOfferId: number): void {
++        for (const snapshot of [...this.uploadSnapshots.values()]) {
++            if (snapshot.offerId >= confirmedOfferId) {
++                continue;
++            }
++            this.pruneSnapshotIfUnused(snapshot);
++        }
++    }
++
++    private enforceSnapshotCap(): void {
++        if (this.uploadSnapshots.size <= RdpFileTransferProvider.MAX_LOCKED_FILE_LISTS) {
++            return;
++        }
++        for (const snapshot of [...this.uploadSnapshots.values()]) {
++            if (this.uploadSnapshots.size <= RdpFileTransferProvider.MAX_LOCKED_FILE_LISTS) {
++                break;
++            }
++            if (
++                snapshot === this.uploadState?.snapshot ||
++                snapshot === this.currentSnapshot ||
++                snapshot === this.retainedSnapshot ||
++                this.isSnapshotLocked(snapshot) ||
++                snapshot.activeReaders.size > 0
++            ) {
++                continue;
++            }
++            this.pruneSnapshot(snapshot);
++        }
++    }
++
++    private peekUploadSnapshot(request: FileContentsRequest): UploadSnapshot | undefined {
++        if (request.dataId !== undefined) {
++            const locked = this.lockedUploads.get(request.dataId);
++            return locked !== undefined && !locked.pruned ? locked : undefined;
++        }
++        if (request.offerId !== undefined) {
++            const byOffer = this.uploadSnapshots.get(request.offerId);
++            return byOffer !== undefined && !byOffer.pruned ? byOffer : undefined;
++        }
++        return this.uploadState?.snapshot ?? this.retainedSnapshot;
++    }
++
++    private resolveUploadTarget(
++        request: FileContentsRequest,
++    ): { snapshot: UploadSnapshot; state?: UploadState } | null {
++        if (request.offerId !== undefined && request.offerId > this.confirmedWireOfferId) {
++            this.confirmedWireOfferId = request.offerId;
++            this.pruneSupersededSnapshots(request.offerId);
++        }
++        if (request.dataId !== undefined || request.offerId !== undefined) {
++            const snapshot = this.peekUploadSnapshot(request);
++            if (snapshot === undefined) {
++                return null;
++            }
++            const state = this.uploadState?.snapshot === snapshot ? this.uploadState : undefined;
++            return { snapshot, state };
++        }
++        if (!this.uploadState) {
++            if (!this.retainedFiles) {
++                return null;
++            }
++            this.rebuildUploadStateFromRetained();
++        }
++        const state = this.uploadState!;
++        return { snapshot: state.snapshot, state };
+     }
+ 
+     /**
+@@ -943,21 +1273,39 @@ export class RdpFileTransferProvider {
       * paste is never pulled, so `uploadState` is released instead of lingering and
       * throwing "Upload already in progress" on every later upload.
       */
@@ -928,6 +1984,10 @@ index 6a08162f..ad36d12f 100644
 +        if (state !== undefined) {
 +            state.offer?.cancelIfUnsent();
 +            this.abortInFlightReads(state);
++            if (this.currentSnapshot === state.snapshot) {
++                this.currentSnapshot = undefined;
++            }
++            this.pruneSnapshotIfUnused(state.snapshot);
 +        }
 +
 +        const err: FileTransferError = cause !== undefined
@@ -945,7 +2005,7 @@ index 6a08162f..ad36d12f 100644
      }
  
      /**
-@@ -969,14 +1096,22 @@ export class RdpFileTransferProvider {
+@@ -969,14 +1317,26 @@ export class RdpFileTransferProvider {
      private supersedeUpload(): void {
          this.clearPasteAckWatchdog();
          this.clearUploadInactivityWatchdog();
@@ -966,6 +2026,10 @@ index 6a08162f..ad36d12f 100644
 +        if (state !== undefined) {
 +            state.offer?.cancelIfUnsent();
 +            this.abortInFlightReads(state);
++            if (this.currentSnapshot === state.snapshot) {
++                this.currentSnapshot = undefined;
++            }
++            this.pruneSnapshotIfUnused(state.snapshot);
 +            if (!state.superseded) {
 +                state.superseded = true;
 +                state.resolve();
@@ -974,7 +2038,7 @@ index 6a08162f..ad36d12f 100644
      }
  
      /**
-@@ -986,10 +1121,16 @@ export class RdpFileTransferProvider {
+@@ -986,10 +1346,20 @@ export class RdpFileTransferProvider {
       * the data again, clears `uploadState`, and resolves the completion promise.
       */
      private finishUploadBatch(state: UploadState): void {
@@ -982,9 +2046,13 @@ index 6a08162f..ad36d12f 100644
 +        if (this.queuedUpload === undefined) {
 +            this.clearUploadInactivityWatchdog();
 +        }
++        // If FormatListResponse was lost yet the remote finished pulling every file, release
++        // the coordinator's live-file hold immediately (no-op when already answered).
++        state.offer?.markTimedOut();
          this.retainedFiles = state.droppedFiles;
 -        this.uploadState = undefined;
 -        state.resolve();
++        this.retainedSnapshot = state.snapshot;
 +        if (this.uploadState === state) {
 +            this.uploadState = undefined;
 +        }
@@ -994,7 +2062,7 @@ index 6a08162f..ad36d12f 100644
      }
  
      /**
-@@ -1285,12 +1426,24 @@ export class RdpFileTransferProvider {
+@@ -1285,12 +1655,24 @@ export class RdpFileTransferProvider {
          this.activeDownloads.clear();
  
          // Clean up active FileReaders, clear timeouts, and reject upload promise
@@ -1012,7 +2080,8 @@ index 6a08162f..ad36d12f 100644
          }
 +        this.queuedUpload = undefined;
          this.uploadState = undefined;
-         this.retainedFiles = undefined;
+-        this.retainedFiles = undefined;
++        this.clearUploadSnapshots();
 +        this.lastFileOffer = null;
 +        if (this.formatListCoordinator === this.defaultFormatListCoordinator) {
 +            this.defaultFormatListCoordinator.reset();
@@ -1020,43 +2089,113 @@ index 6a08162f..ad36d12f 100644
  
          // Clear available files and lock reference
          this.availableFiles = [];
-@@ -1476,14 +1629,15 @@ export class RdpFileTransferProvider {
+@@ -1395,28 +1777,25 @@ export class RdpFileTransferProvider {
+     }
+ 
+     private handleFileContentsRequest(request: FileContentsRequest): void {
+-        // The remote is pulling the files, so the paste was accepted: end the
+-        // clobber-protection window (disarm the watchdog, resume monitoring).
+-        this.acknowledgePaste();
++        const target = this.resolveUploadTarget(request);
++        if (target === null) {
++            console.warn('Received file contents request but no matching upload snapshot is available');
++            this.sendSubmitFileContents(request.streamId, true, new Uint8Array());
++            return;
++        }
+ 
+-        if (!this.uploadState) {
+-            if (!this.retainedFiles) {
+-                console.warn('Received file contents request but no upload in progress');
+-                this.sendSubmitFileContents(request.streamId, true, new Uint8Array());
+-                return;
+-            }
+-            // Re-paste: rebuild uploadState from retained files so the main
+-            // code path handles progress/completion tracking identically.
+-            this.rebuildUploadStateFromRetained();
++        const { snapshot, state } = target;
++        // The remote is pulling the files, so the paste was accepted: end the
++        // clobber-protection window only when this request belongs to the active upload.
++        if (state !== undefined) {
++            this.acknowledgePaste(request);
+         }
+ 
+-        // Non-null: either already existed or just rebuilt from retainedFiles
+-        const state = this.uploadState!;
+-        const { files, droppedFiles } = state;
++        const { files, droppedFiles } = snapshot;
+ 
+         // If this file previously failed (e.g. read timeout), send an error
+         // response for any subsequent requests without aborting the batch.
+-        if (state.failedFiles.has(request.index)) {
++        if (state !== undefined && state.failedFiles.has(request.index)) {
+             this.sendSubmitFileContents(request.streamId, true, new Uint8Array());
+             return;
+         }
+@@ -1459,7 +1838,7 @@ export class RdpFileTransferProvider {
+             // A 0-byte file gets no RANGE request (no bytes to read), so complete it here --
+             // otherwise it never reaches completedFiles and the batch never finishes. Mirrors
+             // the download path's size===0 handling.
+-            if (file.size === 0) {
++            if (file.size === 0 && state !== undefined && this.uploadState === state) {
+                 this.markUploadFileComplete(request.index, file, state.transferIds.get(request.index) ?? -1);
+             }
+         } else if ((request.flags & FileContentsFlags.RANGE) !== 0) {
+@@ -1470,59 +1849,64 @@ export class RdpFileTransferProvider {
+             // Track active reader by streamId for cleanup on abort/dispose
+             // Using streamId (unique per request) instead of file index avoids
+             // collisions if the remote sends concurrent requests for the same file.
+-            state.activeReaders.set(request.streamId, reader);
++            snapshot.activeReaders.set(request.streamId, reader);
+ 
+             // Add timeout to prevent indefinite hangs.
              // On timeout, mark this file as failed and let remaining files continue.
              const timeoutId = setTimeout(() => {
                  reader.abort();
 -                if (this.uploadState !== undefined) {
 -                    this.uploadState.activeReaders.delete(request.streamId);
 -                    this.uploadState.readerTimeouts.delete(request.streamId);
-+                state.activeReaders.delete(request.streamId);
-+                state.readerTimeouts.delete(request.streamId);
-+                if (this.uploadState !== state) {
++                snapshot.activeReaders.delete(request.streamId);
++                snapshot.readerTimeouts.delete(request.streamId);
++                if (this.disposed || snapshot.pruned) {
 +                    return;
                  }
                  this.sendSubmitFileContents(request.streamId, true, new Uint8Array());
-                 const err: FileTransferError = {
-                     message: `File read timeout after ${RdpFileTransferProvider.FILE_READER_TIMEOUT_MS / 1000}s`,
+-                const err: FileTransferError = {
+-                    message: `File read timeout after ${RdpFileTransferProvider.FILE_READER_TIMEOUT_MS / 1000}s`,
 -                    transferId: this.uploadState?.transferIds.get(request.index),
-+                    transferId: state.transferIds.get(request.index),
-                     fileIndex: request.index,
-                     fileName: dropped.name,
-                     direction: 'upload',
-@@ -1491,25 +1645,24 @@ export class RdpFileTransferProvider {
-                 this.emit('error', err);
+-                    fileIndex: request.index,
+-                    fileName: dropped.name,
+-                    direction: 'upload',
+-                };
+-                this.emit('error', err);
++                const activeState = state !== undefined && this.uploadState === state ? state : undefined;
++                if (activeState !== undefined) {
++                    const err: FileTransferError = {
++                        message: `File read timeout after ${RdpFileTransferProvider.FILE_READER_TIMEOUT_MS / 1000}s`,
++                        transferId: activeState.transferIds.get(request.index),
++                        fileIndex: request.index,
++                        fileName: dropped.name,
++                        direction: 'upload',
++                    };
++                    this.emit('error', err);
  
-                 // Mark this file as failed and check if the batch is done
+-                // Mark this file as failed and check if the batch is done
 -                if (this.uploadState !== undefined) {
 -                    this.uploadState.failedFiles.add(request.index);
 -                    this.uploadState.completedFiles.add(request.index);
 -                    if (this.uploadState.completedFiles.size >= this.uploadState.expectedFileCount) {
 -                        this.finishUploadBatch(this.uploadState);
--                    }
-+                state.failedFiles.add(request.index);
-+                state.completedFiles.add(request.index);
-+                if (state.completedFiles.size >= state.expectedFileCount) {
-+                    this.finishUploadBatch(state);
++                    // Mark this file as failed and check if the batch is done
++                    activeState.failedFiles.add(request.index);
++                    activeState.completedFiles.add(request.index);
++                    if (activeState.completedFiles.size >= activeState.expectedFileCount) {
++                        this.finishUploadBatch(activeState);
+                     }
                  }
++                this.pruneSnapshotIfUnused(snapshot);
              }, RdpFileTransferProvider.FILE_READER_TIMEOUT_MS);
-             state.readerTimeouts.set(request.streamId, timeoutId);
+-            state.readerTimeouts.set(request.streamId, timeoutId);
++            snapshot.readerTimeouts.set(request.streamId, timeoutId);
  
              reader.onload = () => {
                  // Clean up reader and timeout after successful read
@@ -1067,60 +2206,42 @@ index 6a08162f..ad36d12f 100644
 -                        clearTimeout(timeout);
 -                        this.uploadState.readerTimeouts.delete(request.streamId);
 -                    }
-+                state.activeReaders.delete(request.streamId);
-+                const timeout = state.readerTimeouts.get(request.streamId);
++                snapshot.activeReaders.delete(request.streamId);
++                const timeout = snapshot.readerTimeouts.get(request.streamId);
 +                if (timeout !== undefined) {
 +                    clearTimeout(timeout);
-+                    state.readerTimeouts.delete(request.streamId);
++                    snapshot.readerTimeouts.delete(request.streamId);
 +                }
-+                if (this.uploadState !== state) {
++                if (this.disposed || snapshot.pruned) {
 +                    return;
                  }
  
                  const data = new Uint8Array(reader.result as ArrayBuffer);
-@@ -1517,50 +1670,49 @@ export class RdpFileTransferProvider {
+                 this.sendSubmitFileContents(request.streamId, false, data);
  
-                 // Track cumulative bytes served per file for robust completion
-                 // detection regardless of chunk request order.
+-                // Track cumulative bytes served per file for robust completion
+-                // detection regardless of chunk request order.
 -                if (this.uploadState !== undefined) {
 -                    const served = (this.uploadState.bytesServed.get(request.index) ?? 0) + data.length;
 -                    this.uploadState.bytesServed.set(request.index, served);
--
--                    // Emit progress (clamp percentage to 100% in case of overlapping ranges)
++                const activeState = state !== undefined && this.uploadState === state ? state : undefined;
++                if (activeState !== undefined) {
++                    // Track cumulative bytes served per file for robust completion
++                    // detection regardless of chunk request order.
++                    const served = (activeState.bytesServed.get(request.index) ?? 0) + data.length;
++                    activeState.bytesServed.set(request.index, served);
+ 
+                     // Emit progress (clamp percentage to 100% in case of overlapping ranges)
 -                    const uploadTransferId = this.uploadState.transferIds.get(request.index) ?? -1;
--                    const progress: TransferProgress = {
--                        transferId: uploadTransferId,
--                        fileIndex: request.index,
--                        fileName: dropped.name,
--                        bytesTransferred: served,
--                        totalBytes: file.size,
--                        percentage: file.size === 0 ? 100 : Math.min((served / file.size) * 100, 100),
--                    };
--                    this.emit('upload-progress', progress);
--
--                    // Check if all bytes for this file have been served
--                    if (served >= file.size) {
--                        this.markUploadFileComplete(request.index, file, uploadTransferId);
--                    }
-+                const served = (state.bytesServed.get(request.index) ?? 0) + data.length;
-+                state.bytesServed.set(request.index, served);
-+
-+                // Emit progress (clamp percentage to 100% in case of overlapping ranges)
-+                const uploadTransferId = state.transferIds.get(request.index) ?? -1;
-+                const progress: TransferProgress = {
-+                    transferId: uploadTransferId,
-+                    fileIndex: request.index,
-+                    fileName: dropped.name,
-+                    bytesTransferred: served,
-+                    totalBytes: file.size,
-+                    percentage: file.size === 0 ? 100 : Math.min((served / file.size) * 100, 100),
-+                };
-+                this.emit('upload-progress', progress);
-+
-+                // Check if all bytes for this file have been served
-+                if (served >= file.size) {
-+                    this.markUploadFileComplete(request.index, file, uploadTransferId);
++                    const uploadTransferId = activeState.transferIds.get(request.index) ?? -1;
+                     const progress: TransferProgress = {
+                         transferId: uploadTransferId,
+                         fileIndex: request.index,
+@@ -1538,44 +1922,49 @@ export class RdpFileTransferProvider {
+                         this.markUploadFileComplete(request.index, file, uploadTransferId);
+                     }
                  }
++                this.pruneSnapshotIfUnused(snapshot);
              };
  
              reader.onerror = () => {
@@ -1132,53 +2253,107 @@ index 6a08162f..ad36d12f 100644
 -                        clearTimeout(timeout);
 -                        this.uploadState.readerTimeouts.delete(request.streamId);
 -                    }
-+                state.activeReaders.delete(request.streamId);
-+                const timeout = state.readerTimeouts.get(request.streamId);
++                snapshot.activeReaders.delete(request.streamId);
++                const timeout = snapshot.readerTimeouts.get(request.streamId);
 +                if (timeout !== undefined) {
 +                    clearTimeout(timeout);
-+                    state.readerTimeouts.delete(request.streamId);
++                    snapshot.readerTimeouts.delete(request.streamId);
 +                }
-+                if (this.uploadState !== state) {
++                if (this.disposed || snapshot.pruned) {
 +                    return;
                  }
  
++                const activeState = state !== undefined && this.uploadState === state ? state : undefined;
                  // If this file already failed (e.g. timeout), the timeout
                  // handler already tracked completion.
 -                if (this.uploadState?.failedFiles.has(request.index) === true) {
-+                if (state.failedFiles.has(request.index) === true) {
++                if (activeState?.failedFiles.has(request.index) === true) {
++                    this.pruneSnapshotIfUnused(snapshot);
                      return;
                  }
  
                  this.sendSubmitFileContents(request.streamId, true, new Uint8Array());
-                 const err: FileTransferError = {
-                     message: 'Failed to read file chunk',
+-                const err: FileTransferError = {
+-                    message: 'Failed to read file chunk',
 -                    transferId: this.uploadState?.transferIds.get(request.index),
-+                    transferId: state.transferIds.get(request.index),
-                     fileIndex: request.index,
-                     fileName: dropped.name,
-                     direction: 'upload',
-@@ -1569,12 +1721,10 @@ export class RdpFileTransferProvider {
-                 this.emit('error', err);
+-                    fileIndex: request.index,
+-                    fileName: dropped.name,
+-                    direction: 'upload',
+-                    cause: reader.error,
+-                };
+-                this.emit('error', err);
++                if (activeState !== undefined) {
++                    const err: FileTransferError = {
++                        message: 'Failed to read file chunk',
++                        transferId: activeState.transferIds.get(request.index),
++                        fileIndex: request.index,
++                        fileName: dropped.name,
++                        direction: 'upload',
++                        cause: reader.error,
++                    };
++                    this.emit('error', err);
  
-                 // Mark this file as failed and let remaining files continue.
+-                // Mark this file as failed and let remaining files continue.
 -                if (this.uploadState !== undefined) {
 -                    this.uploadState.failedFiles.add(request.index);
 -                    this.uploadState.completedFiles.add(request.index);
 -                    if (this.uploadState.completedFiles.size >= this.uploadState.expectedFileCount) {
 -                        this.finishUploadBatch(this.uploadState);
--                    }
-+                state.failedFiles.add(request.index);
-+                state.completedFiles.add(request.index);
-+                if (state.completedFiles.size >= state.expectedFileCount) {
-+                    this.finishUploadBatch(state);
++                    // Mark this file as failed and let remaining files continue.
++                    activeState.failedFiles.add(request.index);
++                    activeState.completedFiles.add(request.index);
++                    if (activeState.completedFiles.size >= activeState.expectedFileCount) {
++                        this.finishUploadBatch(activeState);
+                     }
                  }
++                this.pruneSnapshotIfUnused(snapshot);
              };
  
-@@ -1912,9 +2062,36 @@ export class RdpFileTransferProvider {
+             reader.readAsArrayBuffer(chunk);
+@@ -1613,16 +2002,30 @@ export class RdpFileTransferProvider {
+         }
+ 
+         const fileCount = dropped.filter((d) => d.isDirectory !== true).length;
++        const files = dropped.map((d) => d.file);
++        const snapshot: UploadSnapshot =
++            this.retainedSnapshot && !this.retainedSnapshot.pruned
++                ? this.retainedSnapshot
++                : {
++                      offerId: this.nextUploadOfferId++,
++                      files,
++                      droppedFiles: dropped,
++                      activeReaders: new Map(),
++                      readerTimeouts: new Map(),
++                  };
++        this.uploadSnapshots.set(snapshot.offerId, snapshot);
+ 
+         this.uploadState = {
+-            files: dropped.map((d) => d.file),
++            offerId: snapshot.offerId,
++            snapshot,
++            files,
+             droppedFiles: dropped,
+             failedFiles: new Set(),
+             expectedFileCount: fileCount,
+             completedFiles: new Set(),
+             bytesServed: new Map(),
+-            activeReaders: new Map(),
+-            readerTimeouts: new Map(),
++            activeReaders: snapshot.activeReaders,
++            readerTimeouts: snapshot.readerTimeouts,
+             transferIds,
+             resolve: () => {},
+             reject: () => {},
+@@ -1912,18 +2315,79 @@ export class RdpFileTransferProvider {
       * transfer are left alone.
       */
      private handleFormatListResponse(ok: boolean): void {
 +        const answered = this.formatListCoordinator.handleFormatListResponse(ok);
++        const answeredOwner = answered?.kind === 'files' ? (answered.owner as UploadState | undefined) : undefined;
++        if (answeredOwner !== undefined && answeredOwner.offerId > this.confirmedWireOfferId) {
++            this.confirmedWireOfferId = answeredOwner.offerId;
++            this.pruneSupersededSnapshots(answeredOwner.offerId);
++        }
          this.emit('format-list-response', ok);
 -        if (!ok && this.pasteAckTimeout !== undefined) {
 -            this.failPendingUpload('The remote rejected the file list, so the paste was not accepted');
@@ -1191,17 +2366,21 @@ index 6a08162f..ad36d12f 100644
 +                    this.failPendingUpload('The remote rejected the file list, so the paste was not accepted');
 +                }
 +            }
-+        }
-+    }
-+
+         }
+     }
+ 
+-    private handleLock(_dataId: number): void {
+-        // Remote locked their clipboard (informational only for uploads).
 +    /**
 +     * Called when the WASM session failed `initiate_file_copy` before emitting any `FormatList`
 +     * (for example against a peer that did not negotiate `STREAM_FILECLIP_ENABLED`). Rolls back
 +     * the reserved coordinator slot so no phantom reply is awaited and later offers are not paused.
 +     */
-+    private handleFileCopyFailed(reason: string): void {
-+        const rolledBack = this.formatListCoordinator.rollbackUnsentFileOffer?.(this.uploadState) ?? null;
-+        if (this.uploadState !== undefined) {
++    private handleFileCopyFailed(reason: string, offerId?: number): void {
++        const targetOwner =
++            offerId !== undefined && this.uploadState?.offerId !== offerId ? undefined : this.uploadState;
++        const rolledBack = this.formatListCoordinator.rollbackUnsentFileOffer?.(targetOwner) ?? null;
++        if (this.uploadState !== undefined && (offerId === undefined || this.uploadState.offerId === offerId)) {
 +            if (rolledBack === null || (rolledBack.kind === 'files' && rolledBack.owner === this.uploadState)) {
 +                if (rolledBack?.alreadySettled) {
 +                    this.supersedeUpload();
@@ -1210,29 +2389,100 @@ index 6a08162f..ad36d12f 100644
 +                    this.failPendingUpload('Failed to initiate file upload', new Error(reason));
 +                }
 +            }
-         }
++        }
      }
  
+-    private handleUnlock(_dataId: number): void {
+-        // Remote unlocked their clipboard (informational only for uploads).
++    private handleRemoteClipboardOffer(): void {
++        this.formatListCoordinator.notifyRemoteClipboardChanged?.();
++    }
++
++    private handleLock(dataId: number, offerId?: number): void {
++        if (offerId !== undefined && offerId > this.confirmedWireOfferId) {
++            this.confirmedWireOfferId = offerId;
++            this.pruneSupersededSnapshots(offerId);
++        }
++        const snapshot =
++            offerId !== undefined
++                ? this.uploadSnapshots.get(offerId)
++                : (this.uploadState?.snapshot ?? this.retainedSnapshot ?? this.currentSnapshot);
++        if (snapshot === undefined || snapshot.pruned) {
++            return;
++        }
++        if (!this.lockedUploads.has(dataId) && this.lockedUploads.size >= RdpFileTransferProvider.MAX_LOCKED_FILE_LISTS) {
++            const oldest = this.lockedUploads.keys().next().value;
++            if (oldest !== undefined) {
++                this.handleUnlock(oldest);
++            }
++        }
++        this.lockedUploads.set(dataId, snapshot);
++        this.uploadSnapshots.set(snapshot.offerId, snapshot);
++    }
++
++    private handleUnlock(dataId: number): void {
++        const snapshot = this.lockedUploads.get(dataId);
++        if (snapshot === undefined) {
++            return;
++        }
++        this.lockedUploads.delete(dataId);
++        this.pruneSnapshotIfUnused(snapshot);
+     }
+ 
+     private handleLocksExpired(clipDataIds: Uint32Array): void {
 diff --git a/web-client/iron-remote-desktop-rdp/src/extensions.ts b/web-client/iron-remote-desktop-rdp/src/extensions.ts
-index 93e7006f..83a7f6af 100644
+index 93e7006f..94d1e959 100644
 --- a/web-client/iron-remote-desktop-rdp/src/extensions.ts
 +++ b/web-client/iron-remote-desktop-rdp/src/extensions.ts
-@@ -49,6 +49,10 @@ export function formatListResponseCallback(cb: (ok: boolean) => void): Extension
+@@ -22,6 +22,7 @@ export function fileContentsRequestCallback(
+         position: number;
+         size: number;
+         dataId?: number;
++        offerId?: number;
+     }) => void,
+ ): Extension {
+     return new Extension('file_contents_request_callback', cb as unknown);
+@@ -33,7 +34,7 @@ export function fileContentsResponseCallback(
+     return new Extension('file_contents_response_callback', cb as unknown);
+ }
+ 
+-export function lockCallback(cb: (dataId: number) => void): Extension {
++export function lockCallback(cb: (dataId: number, offerId?: number) => void): Extension {
+     return new Extension('lock_callback', cb as unknown);
+ }
+ 
+@@ -49,6 +50,14 @@ export function formatListResponseCallback(cb: (ok: boolean) => void): Extension
      return new Extension('format_list_response_callback', cb as unknown);
  }
  
-+export function fileCopyFailedCallback(cb: (reason: string) => void): Extension {
++export function fileCopyFailedCallback(cb: (reason: string, offerId?: number) => void): Extension {
 +    return new Extension('file_copy_failed_callback', cb as unknown);
++}
++
++export function remoteClipboardOfferCallback(cb: (offerId: number) => void): Extension {
++    return new Extension('remote_clipboard_offer_callback', cb as unknown);
 +}
 +
  // Virtual printer (RDPDR) extensions
  //
  // Registering `printJobStreamCallbacks` activates the browser-side virtual
+@@ -231,6 +240,9 @@ export function submitFileContents(params: { stream_id: number; is_error: boolea
+     return new Extension('submit_file_contents', params as unknown);
+ }
+ 
+-export function initiateFileCopy(files: FileInfo[]): Extension {
+-    return new Extension('initiate_file_copy', files as unknown);
++export function initiateFileCopy(files: FileInfo[], offerId?: number): Extension {
++    return new Extension(
++        'initiate_file_copy',
++        offerId !== undefined ? ({ files, offer_id: offerId } as unknown) : (files as unknown),
++    );
+ }
 diff --git a/web-client/iron-remote-desktop/src/interfaces/FileTransferProvider.ts b/web-client/iron-remote-desktop/src/interfaces/FileTransferProvider.ts
-index 95a3338a..0ce2ad5c 100644
+index 95a3338a..821820c9 100644
 --- a/web-client/iron-remote-desktop/src/interfaces/FileTransferProvider.ts
 +++ b/web-client/iron-remote-desktop/src/interfaces/FileTransferProvider.ts
-@@ -1,6 +1,45 @@
+@@ -1,6 +1,55 @@
  import type { Extension } from './Extension';
  import type { Session } from './Session';
  
@@ -1242,6 +2492,10 @@ index 95a3338a..0ce2ad5c 100644
 +    readonly id: number;
 +    readonly kind: 'clipboard' | 'files';
 +    readonly answered: Promise<FormatListOutcome>;
++    /** True when this offer had to wait behind an unanswered offer instead of dispatching immediately. */
++    readonly queued?: boolean;
++    /** Returns true once this offer has been dispatched onto the wire. */
++    isSent?(): boolean;
 +    /** Marks that the caller stopped waiting for this offer while keeping its wire slot reserved. */
 +    markTimedOut(): void;
 +    /** Cancels this offer if it is still queued and has not been sent on the wire yet. */
@@ -1271,6 +2525,12 @@ index 95a3338a..0ce2ad5c 100644
 +    onAnnouncement(listener: (kind: 'clipboard' | 'files', id: number) => void): () => void;
 +    /** Subscribe to incoming remote clipboard changes (including text-only copies on unfocused panes). */
 +    onRemoteClipboardChanged?(listener: () => void): () => void;
++    /** Notify listeners immediately when a remote clipboard offer arrives. */
++    notifyRemoteClipboardChanged?(): void;
++    /** Drop any queued outbound text/image clipboard announcement before it dispatches onto the wire. */
++    cancelQueuedClipboard?(): void;
++    /** Register a host permission check evaluated right before dispatching a non-empty clipboard offer. */
++    setClipboardSendAllowed?(allowed: (() => boolean) | null): void;
 +    /** Returns and clears the offer registered by the most recent manual sendClipboardData() call, if any. */
 +    takeLastManualClipboardOffer(): FormatListOffer | null;
 +}
@@ -1278,7 +2538,7 @@ index 95a3338a..0ce2ad5c 100644
  /**
   * Protocol-agnostic interface for file transfer providers.
   *
-@@ -21,6 +60,9 @@ export interface FileTransferProvider {
+@@ -21,6 +70,9 @@ export interface FileTransferProvider {
      /** Called when an upload ends or is abandoned. */
      onUploadFinished?: () => void;
  
@@ -1308,10 +2568,18 @@ index 1a82d57a..1987d37d 100644
  export { Config } from './services/Config';
  export { ConfigBuilder } from './services/ConfigBuilder';
 diff --git a/web-client/iron-remote-desktop/src/services/clipboard.service.ts b/web-client/iron-remote-desktop/src/services/clipboard.service.ts
-index d5fc74f2..9069b202 100644
+index d5fc74f2..09293cb3 100644
 --- a/web-client/iron-remote-desktop/src/services/clipboard.service.ts
 +++ b/web-client/iron-remote-desktop/src/services/clipboard.service.ts
-@@ -448,10 +448,11 @@ export class ClipboardService {
+@@ -158,6 +158,7 @@ export class ClipboardService {
+             return;
+         }
+         this.paused = paused;
++        this.remoteDesktopService.setClipboardPaused?.(paused);
+         if (!paused) {
+             if (this.withdrawn) {
+                 this.withdrawn = false;
+@@ -448,10 +449,11 @@ export class ClipboardService {
              throwIronError('The clipboard is paused or the session has ended.');
          }
  
@@ -1324,7 +2592,7 @@ index d5fc74f2..9069b202 100644
          }
      }
  
-@@ -565,6 +566,7 @@ export class ClipboardService {
+@@ -565,6 +567,7 @@ export class ClipboardService {
              if (this.disposed) {
                  return;
              }
@@ -1332,7 +2600,7 @@ index d5fc74f2..9069b202 100644
              if (this.lastSentClipboardData && !this.paused) {
                  this.offeredLatest = true;
                  await this.remoteDesktopService.onClipboardChanged(this.lastSentClipboardData);
-@@ -782,10 +784,11 @@ export class ClipboardService {
+@@ -782,10 +785,11 @@ export class ClipboardService {
              throwIronError('The clipboard is paused or the session has ended.');
          }
  
@@ -1347,10 +2615,10 @@ index d5fc74f2..9069b202 100644
  }
 diff --git a/web-client/iron-remote-desktop/src/services/format-list-coordinator.ts b/web-client/iron-remote-desktop/src/services/format-list-coordinator.ts
 new file mode 100644
-index 00000000..bdd888be
+index 00000000..67fbcc10
 --- /dev/null
 +++ b/web-client/iron-remote-desktop/src/services/format-list-coordinator.ts
-@@ -0,0 +1,404 @@
+@@ -0,0 +1,501 @@
 +import type {
 +    FormatListCoordinator,
 +    FormatListOffer,
@@ -1359,11 +2627,13 @@ index 00000000..bdd888be
 +} from '../interfaces/FileTransferProvider';
 +
 +const MAX_OUTSTANDING_OFFERS = 64;
++const DEFAULT_FILE_RESPONSE_TIMEOUT_MS = 10_000;
 +
 +interface OutboundEntry {
 +    readonly id: number;
 +    readonly kind: 'clipboard' | 'files';
 +    readonly manual: boolean;
++    readonly requiresPermission: boolean;
 +    readonly contentKey?: string;
 +    readonly owner?: unknown;
 +    readonly send: () => Promise<void> | void;
@@ -1372,7 +2642,9 @@ index 00000000..bdd888be
 +    resolve: (outcome: FormatListOutcome) => void;
 +    settled: boolean;
 +    sent: boolean;
++    initiallyQueued: boolean;
 +    timedOut: boolean;
++    replyTimer?: ReturnType<typeof setTimeout>;
 +}
 +
 +/**
@@ -1386,6 +2658,9 @@ index 00000000..bdd888be
 + * - Text/image announcements wait behind a live (non-timed-out) file offer, and go straight
 + *   to the wire otherwise so text-only use and text pasting after a missing answer are never
 + *   blocked.
++ * - Every dispatched file offer has an independent reply-slot timeout so a lost
++ *   FormatListResponse cannot stall focused text sync even if a file read or remote-copy
++ *   teardown disarms the upload watchdog.
 + * - Timing out cancels the caller's wait while keeping the offer's slot in `outstanding`,
 + *   marking the channel unsynchronized until outstanding answers drain or MonitorReady resets
 + *   the channel.
@@ -1397,9 +2672,34 @@ index 00000000..bdd888be
 +    private desynchronized = false;
 +    private overflowed = false;
 +    private lastManualClipboardOffer: FormatListOffer | null = null;
++    private clipboardSendAllowed: (() => boolean) | null = null;
++    private readonly fileResponseTimeoutMs: number;
 +    private readonly syncListeners = new Set<() => void>();
 +    private readonly announcementListeners = new Set<(kind: 'clipboard' | 'files', id: number) => void>();
 +    private readonly remoteClipboardListeners = new Set<() => void>();
++
++    constructor(fileResponseTimeoutMs = DEFAULT_FILE_RESPONSE_TIMEOUT_MS) {
++        this.fileResponseTimeoutMs = fileResponseTimeoutMs;
++    }
++
++    setClipboardSendAllowed(allowed: (() => boolean) | null): void {
++        this.clipboardSendAllowed = allowed;
++    }
++
++    isClipboardSendAllowed(): boolean {
++        return this.clipboardSendAllowed ? this.clipboardSendAllowed() : true;
++    }
++
++    cancelQueuedClipboard(): void {
++        if (this.queued?.kind === 'clipboard') {
++            const dropped = this.queued;
++            this.queued = null;
++            if (this.lastManualClipboardOffer?.id === dropped.id) {
++                this.lastManualClipboardOffer = null;
++            }
++            this.settle(dropped, 'superseded');
++        }
++    }
 +
 +    clearLastManualClipboardOffer(): void {
 +        this.lastManualClipboardOffer = null;
@@ -1446,7 +2746,18 @@ index 00000000..bdd888be
 +        }
 +    }
 +
-+    announceClipboard(send: () => Promise<void>, manual = false, contentKey?: string): Promise<void> {
++    announceClipboard(
++        send: () => Promise<void>,
++        manual = false,
++        contentKey?: string,
++        requiresPermission = true,
++    ): Promise<void> {
++        if (requiresPermission && !this.isClipboardSendAllowed()) {
++            if (manual) {
++                this.lastManualClipboardOffer = null;
++            }
++            return Promise.resolve();
++        }
 +        if (!manual && contentKey !== undefined) {
 +            const latest = this.queued ?? this.outstanding[this.outstanding.length - 1];
 +            if (
@@ -1461,7 +2772,7 @@ index 00000000..bdd888be
 +                return Promise.resolve();
 +            }
 +        }
-+        const entry = this.createEntry('clipboard', send, undefined, undefined, manual, contentKey);
++        const entry = this.createEntry('clipboard', send, undefined, undefined, manual, contentKey, requiresPermission);
 +        const handle = this.wrap(entry);
 +        this.supersedePending();
 +        this.notifyAnnouncement('clipboard', entry.id);
@@ -1469,6 +2780,7 @@ index 00000000..bdd888be
 +            this.lastManualClipboardOffer = handle;
 +        }
 +        if (this.hasLiveFileOffer()) {
++            entry.initiallyQueued = true;
 +            this.queued = entry;
 +            return Promise.resolve();
 +        }
@@ -1476,13 +2788,14 @@ index 00000000..bdd888be
 +    }
 +
 +    announceFiles(send: () => void, owner?: unknown, onSendFailure?: (error: unknown) => void): FormatListOffer {
-+        const entry = this.createEntry('files', send, owner, onSendFailure, false, undefined);
++        const entry = this.createEntry('files', send, owner, onSendFailure, false, undefined, false);
 +        const handle = this.wrap(entry);
 +        this.supersedePending();
 +        this.notifyAnnouncement('files', entry.id);
 +        if (this.outstanding.length === 0) {
 +            this.dispatchSync(entry);
 +        } else {
++            entry.initiallyQueued = true;
 +            this.queued = entry;
 +        }
 +        return handle;
@@ -1500,6 +2813,7 @@ index 00000000..bdd888be
 +            return null;
 +        }
 +        const [entry] = this.outstanding.splice(idx, 1);
++        this.clearReplyTimer(entry);
 +        const alreadySettled = entry.settled;
 +        this.settle(entry, 'failed');
 +        if (this.outstanding.length === 0) {
@@ -1523,6 +2837,7 @@ index 00000000..bdd888be
 +        if (!answered) {
 +            return null;
 +        }
++        this.clearReplyTimer(answered);
 +        const alreadySettled = answered.settled;
 +        this.settle(answered, ok ? 'accepted' : 'refused');
 +        if (this.outstanding.length === 0) {
@@ -1554,8 +2869,16 @@ index 00000000..bdd888be
 +        this.lastManualClipboardOffer = null;
 +    }
 +
++    private clearReplyTimer(entry: OutboundEntry): void {
++        if (entry.replyTimer !== undefined) {
++            clearTimeout(entry.replyTimer);
++            entry.replyTimer = undefined;
++        }
++    }
++
 +    private clearPendingEntries(): void {
 +        for (const entry of this.outstanding.splice(0)) {
++            this.clearReplyTimer(entry);
 +            this.settle(entry, 'superseded');
 +        }
 +        if (this.queued) {
@@ -1576,6 +2899,7 @@ index 00000000..bdd888be
 +        onSendFailure?: (error: unknown) => void,
 +        manual = false,
 +        contentKey?: string,
++        requiresPermission = false,
 +    ): OutboundEntry {
 +        let resolve!: (outcome: FormatListOutcome) => void;
 +        const answered = new Promise<FormatListOutcome>((r) => {
@@ -1585,6 +2909,7 @@ index 00000000..bdd888be
 +            id: ++this.seq,
 +            kind,
 +            manual,
++            requiresPermission,
 +            contentKey,
 +            owner,
 +            send,
@@ -1593,6 +2918,7 @@ index 00000000..bdd888be
 +            resolve,
 +            settled: false,
 +            sent: false,
++            initiallyQueued: false,
 +            timedOut: false,
 +        };
 +    }
@@ -1601,6 +2927,10 @@ index 00000000..bdd888be
 +        return {
 +            id: entry.id,
 +            kind: entry.kind,
++            get queued() {
++                return entry.initiallyQueued;
++            },
++            isSent: () => entry.sent,
 +            answered: entry.answered,
 +            markTimedOut: () => this.markTimedOut(entry),
 +            cancelIfUnsent: () => this.cancelIfUnsent(entry),
@@ -1610,6 +2940,9 @@ index 00000000..bdd888be
 +    private cancelIfUnsent(entry: OutboundEntry): void {
 +        if (this.queued === entry) {
 +            this.queued = null;
++            if (this.lastManualClipboardOffer?.id === entry.id) {
++                this.lastManualClipboardOffer = null;
++            }
 +            this.settle(entry, 'superseded');
 +        }
 +    }
@@ -1639,21 +2972,29 @@ index 00000000..bdd888be
 +        if (!inOutstanding && !isQueued) {
 +            return;
 +        }
-+        entry.timedOut = true;
-+        this.desynchronized = true;
 +        if (isQueued) {
 +            this.queued = null;
++            this.desynchronized = true;
 +            for (const pending of this.outstanding) {
++                this.clearReplyTimer(pending);
 +                pending.timedOut = true;
 +            }
-+            this.settle(entry, 'failed');
 +            if (entry.kind === 'clipboard') {
++                // Release the stuck file offer ahead of this queued clipboard announcement and
++                // dispatch it now, keeping `entry` unsettled until its deferred send completes
++                // and settles (or fails on send error / follow-up timeout).
 +                void this.dispatchAsync(entry, null).catch((err) => {
 +                    entry.onSendFailure?.(err);
 +                });
++                return;
 +            }
++            entry.timedOut = true;
++            this.settle(entry, 'failed');
 +            return;
 +        }
++        this.clearReplyTimer(entry);
++        entry.timedOut = true;
++        this.desynchronized = true;
 +        this.settle(entry, 'failed');
 +        // Do not leave a waiting text announcement stalled behind a timed-out file offer.
 +        if (this.queued?.kind === 'clipboard' && !this.hasLiveFileOffer()) {
@@ -1670,20 +3011,31 @@ index 00000000..bdd888be
 +        if (this.outstanding.length >= MAX_OUTSTANDING_OFFERS) {
 +            const dropped = this.outstanding.shift();
 +            if (dropped) {
++                this.clearReplyTimer(dropped);
 +                this.settle(dropped, 'superseded');
 +            }
 +            this.overflowed = true;
 +            this.desynchronized = true;
 +        }
 +        this.outstanding.push(entry);
++        if (entry.kind === 'files' && this.fileResponseTimeoutMs > 0) {
++            entry.replyTimer = setTimeout(() => {
++                entry.replyTimer = undefined;
++                this.markTimedOut(entry);
++            }, this.fileResponseTimeoutMs);
++        }
 +    }
 +
 +    private removeFailedSend(entry: OutboundEntry, manualHandle: FormatListOffer | null): void {
++        this.clearReplyTimer(entry);
 +        const idx = this.outstanding.indexOf(entry);
 +        if (idx >= 0) {
 +            this.outstanding.splice(idx, 1);
 +        }
-+        if (manualHandle && this.lastManualClipboardOffer === manualHandle) {
++        if (
++            (manualHandle && this.lastManualClipboardOffer === manualHandle) ||
++            this.lastManualClipboardOffer?.id === entry.id
++        ) {
 +            this.lastManualClipboardOffer = null;
 +        }
 +        this.settle(entry, 'failed');
@@ -1703,6 +3055,19 @@ index 00000000..bdd888be
 +    }
 +
 +    private dispatchAsync(entry: OutboundEntry, manualHandle: FormatListOffer | null): Promise<void> {
++        if (entry.kind === 'clipboard' && entry.requiresPermission && !this.isClipboardSendAllowed()) {
++            if (
++                (manualHandle && this.lastManualClipboardOffer === manualHandle) ||
++                this.lastManualClipboardOffer?.id === entry.id
++            ) {
++                this.lastManualClipboardOffer = null;
++            }
++            this.settle(entry, 'superseded');
++            if (this.outstanding.length === 0) {
++                this.flushQueued();
++            }
++            return Promise.resolve();
++        }
 +        this.pushOutstanding(entry);
 +        try {
 +            const result = entry.send();
@@ -1757,10 +3122,10 @@ index 00000000..bdd888be
 +}
 diff --git a/web-client/iron-remote-desktop/src/services/formatListCoordination.test.ts b/web-client/iron-remote-desktop/src/services/formatListCoordination.test.ts
 new file mode 100644
-index 00000000..697e56e8
+index 00000000..ddd1e470
 --- /dev/null
 +++ b/web-client/iron-remote-desktop/src/services/formatListCoordination.test.ts
-@@ -0,0 +1,370 @@
+@@ -0,0 +1,488 @@
 +import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 +import { RemoteDesktopService } from './remote-desktop.service';
 +import { ClipboardService } from './clipboard.service';
@@ -2130,9 +3495,127 @@ index 00000000..697e56e8
 +        expect(remoteChanges).toBe(1);
 +        off();
 +    });
++
++    it('drops a queued text offer when outbound clipboard permission narrows before the preceding file reply', async () => {
++        const coordinator = provider.coordinator! as OutboundFormatListCoordinator;
++        let allowed = true;
++        coordinator.setClipboardSendAllowed(() => allowed);
++
++        // Case A: Explicit cancellation on narrowing (e.g. applyClipboard -> revoke / stopSending).
++        coordinator.announceFiles(() => wire.push('files:a.txt'), 'a');
++        local = 'secret text A';
++        await clipboard.sendClipboardData();
++        const offerA = coordinator.takeLastManualClipboardOffer()!;
++        expect(wire).toEqual(['files:a.txt']);
++
++        allowed = false;
++        coordinator.cancelQueuedClipboard();
++        coordinator.handleFormatListResponse(true);
++        await Promise.resolve();
++        expect(wire).toEqual(['files:a.txt']);
++        expect(await offerA.answered).toBe('superseded');
++
++        // Case B: Permission narrows without explicit cancelQueuedClipboard(); dispatch guard must still block it.
++        allowed = true;
++        coordinator.announceFiles(() => wire.push('files:b.txt'), 'b');
++        local = 'secret text B';
++        await clipboard.sendClipboardData();
++        const offerB = coordinator.takeLastManualClipboardOffer()!;
++        expect(wire).toEqual(['files:a.txt', 'files:b.txt']);
++
++        allowed = false;
++        coordinator.handleFormatListResponse(true);
++        await Promise.resolve();
++        expect(wire).toEqual(['files:a.txt', 'files:b.txt']);
++        expect(await offerB.answered).toBe('superseded');
++    });
++
++    it('does not settle a queued manual text offer before its deferred send succeeds and settles on timeout', async () => {
++        const coordinator = provider.coordinator! as OutboundFormatListCoordinator;
++
++        // Case A: Deferred send fails after timing out behind an unanswered file offer.
++        {
++            const coord = new OutboundFormatListCoordinator();
++            let sendCalls = 0;
++            coord.announceFiles(() => {}, 'files-1');
++            await coord.announceClipboard(
++                async () => {
++                    sendCalls++;
++                    throw new Error('session closed');
++                },
++                true,
++                'text-1',
++            );
++            const manual = coord.takeLastManualClipboardOffer()!;
++            expect(manual.queued).toBe(true);
++            expect(manual.isSent?.()).toBe(false);
++
++            let outcome: string | null = null;
++            void manual.answered.then((o) => {
++                outcome = o;
++            });
++
++            // First markTimedOut releases the stuck file offer and starts dispatching text.
++            manual.markTimedOut();
++            await Promise.resolve();
++            await Promise.resolve();
++            expect(sendCalls).toBe(1);
++            expect(outcome).toBe('failed');
++            coord.reset();
++        }
++
++        // Case B: Deferred send succeeds after timing out behind an unanswered file offer; offer must
++        // stay unsettled until its own FormatListResponse confirms it (or a follow-up timeout fails it).
++        {
++            const coord = new OutboundFormatListCoordinator();
++            const order: string[] = [];
++            let resolveSend!: () => void;
++            coord.announceFiles(() => order.push('files'), 'files-2');
++            await coord.announceClipboard(
++                async () => {
++                    order.push('text-dispatch-start');
++                    await new Promise<void>((r) => {
++                        resolveSend = r;
++                    });
++                    order.push('text-dispatch-done');
++                },
++                true,
++                'text-2',
++            );
++            const manual = coord.takeLastManualClipboardOffer()!;
++            let outcome: string | null = null;
++            void manual.answered.then((o) => {
++                outcome = o;
++            });
++
++            manual.markTimedOut();
++            await Promise.resolve();
++            expect(order).toEqual(['files', 'text-dispatch-start']);
++            expect(outcome).toBeNull();
++
++            resolveSend();
++            await Promise.resolve();
++            await Promise.resolve();
++            expect(order).toEqual(['files', 'text-dispatch-start', 'text-dispatch-done']);
++            expect(outcome).toBeNull();
++
++            // First reply drains the timed-out file offer; text is still awaiting its own reply.
++            coord.handleFormatListResponse(true);
++            await Promise.resolve();
++            expect(outcome).toBeNull();
++
++            // Second reply confirms the text offer.
++            coord.handleFormatListResponse(true);
++            expect(await manual.answered).toBe('accepted');
++            coord.reset();
++        }
++
++        // Verify the test harness coordinator is still clean.
++        expect(coordinator.isSynchronized()).toBe(true);
++    });
 +});
 diff --git a/web-client/iron-remote-desktop/src/services/remote-desktop.service.ts b/web-client/iron-remote-desktop/src/services/remote-desktop.service.ts
-index a49454c6..81dcafc1 100644
+index a49454c6..5404308e 100644
 --- a/web-client/iron-remote-desktop/src/services/remote-desktop.service.ts
 +++ b/web-client/iron-remote-desktop/src/services/remote-desktop.service.ts
 @@ -18,6 +18,7 @@ import type { Extension } from '../interfaces/Extension';
@@ -2179,16 +3662,17 @@ index a49454c6..81dcafc1 100644
  export class RemoteDesktopService {
      private module: RemoteDesktopModule;
      private canvas?: HTMLCanvasElement;
-@@ -36,6 +66,8 @@ export class RemoteDesktopService {
+@@ -36,6 +66,9 @@ export class RemoteDesktopService {
      private onWarningCallback?: OnWarning;
      private onClipboardRemoteUpdate?: OnClipboardRemoteUpdate;
      private fileTransferProvider?: FileTransferProvider;
 +    private readonly formatListCoordinator = new OutboundFormatListCoordinator();
 +    private formatListCoordinated = false;
++    private clipboardPaused = false;
      private cursorHasOverride: boolean = false;
      private lastCursorStyle: string = 'default';
      private enableClipboard: boolean = true;
-@@ -114,8 +146,13 @@ export class RemoteDesktopService {
+@@ -114,8 +147,13 @@ export class RemoteDesktopService {
       * @returns The same provider, for chaining
       */
      enableFileTransfer(provider: FileTransferProvider): FileTransferProvider {
@@ -2202,7 +3686,7 @@ index a49454c6..81dcafc1 100644
          this.enableClipboard = true;
          return provider;
      }
-@@ -155,6 +192,7 @@ export class RemoteDesktopService {
+@@ -155,6 +193,7 @@ export class RemoteDesktopService {
          this.connectionGeneration++;
          const session = this.session;
          this.session = undefined;
@@ -2210,7 +3694,7 @@ index a49454c6..81dcafc1 100644
          this.sessionEndedObservable.publish(null);
          this.fileTransferProvider?.dispose();
          session?.shutdown();
-@@ -185,6 +223,7 @@ export class RemoteDesktopService {
+@@ -185,6 +224,7 @@ export class RemoteDesktopService {
          const previous = this.session;
          if (previous) {
              this.session = undefined;
@@ -2218,7 +3702,7 @@ index a49454c6..81dcafc1 100644
              this.sessionEndedObservable.publish(null);
              previous.shutdown();
          }
-@@ -208,7 +247,10 @@ export class RemoteDesktopService {
+@@ -208,7 +248,10 @@ export class RemoteDesktopService {
  
          if (this.onRemoteClipboardChanged != null && this.enableClipboard) {
              sessionBuilder.remoteClipboardChangedCallback((data) => {
@@ -2230,7 +3714,7 @@ index a49454c6..81dcafc1 100644
              });
          }
          if (this.onForceClipboardUpdate != null && this.enableClipboard) {
-@@ -245,6 +287,7 @@ export class RemoteDesktopService {
+@@ -245,6 +288,7 @@ export class RemoteDesktopService {
              throw new Error('The connection was replaced or closed.');
          }
          this.session = session;
@@ -2238,7 +3722,7 @@ index a49454c6..81dcafc1 100644
          this.fileTransferProvider?.setSession(session);
  
          this.resizeObservable.publish({
-@@ -261,6 +304,7 @@ export class RemoteDesktopService {
+@@ -261,6 +305,7 @@ export class RemoteDesktopService {
              } finally {
                  if (isCurrent()) {
                      this.session = undefined;
@@ -2246,7 +3730,7 @@ index a49454c6..81dcafc1 100644
                      this.sessionEndedObservable.publish(null);
                      this.setVisibility(false);
                  }
-@@ -352,20 +396,59 @@ export class RemoteDesktopService {
+@@ -352,20 +397,71 @@ export class RemoteDesktopService {
          this.session?.resize(width, height, scale, physicalWidth, physicalHeight);
      }
  
@@ -2256,6 +3740,13 @@ index a49454c6..81dcafc1 100644
 +
 +    resetFormatListCoordination(): void {
 +        this.formatListCoordinator.resetForResync();
++    }
++
++    setClipboardPaused(paused: boolean): void {
++        this.clipboardPaused = paused;
++        if (paused) {
++            this.formatListCoordinator.cancelQueuedClipboard();
++        }
 +    }
 +
      /// Triggered by the browser when local clipboard is updated. Clipboard backend should
@@ -2282,10 +3773,14 @@ index a49454c6..81dcafc1 100644
 +                if (this.session !== session) {
 +                    throw new Error('The clipboard session ended before the update could be sent.');
 +                }
++                if (this.clipboardPaused || !this.formatListCoordinator.isClipboardSendAllowed()) {
++                    throw new Error('Outbound clipboard sharing is disabled.');
++                }
 +                await session.onClipboardPaste(data);
 +            },
 +            manual,
 +            contentKey,
++            true,
 +        );
      }
  
@@ -2311,6 +3806,7 @@ index a49454c6..81dcafc1 100644
 +            },
 +            false,
 +            '',
++            false,
 +        );
      }
  

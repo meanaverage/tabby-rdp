@@ -3417,13 +3417,17 @@ export class RemoteDesktopService {
         const { ui, files } = session
         taken.then(ok => {
             if (!ok) {
-                const reason = kind === 'files' ? files?.outcomeReason(offerId) : undefined
+                const reason = kind === 'files' ? files?.outcomeReason(offerId) : files?.lastClipboardOutcomeReason?.()
                 if (reason === 'superseded') {
                     session.log.push(`${what}: no Ctrl+V: another clipboard offer replaced this one meanwhile`)
                 } else if (reason === 'timeout') {
-                    session.log.push(`${what}: no Ctrl+V: the remote did not answer the file offer in time`)
+                    session.log.push(kind === 'files'
+                        ? `${what}: no Ctrl+V: the remote did not answer the file offer in time`
+                        : `${what}: no Ctrl+V: the remote did not confirm the clipboard update in time`)
                 } else if (reason === 'failed') {
-                    session.log.push(`${what}: no Ctrl+V: the file offer failed before it was accepted`)
+                    session.log.push(kind === 'files'
+                        ? `${what}: no Ctrl+V: the file offer failed before it was accepted`
+                        : `${what}: no Ctrl+V: the clipboard update could not be sent`)
                 } else {
                     session.log.push(`${what}: the remote refused the ${kind}`)
                 }

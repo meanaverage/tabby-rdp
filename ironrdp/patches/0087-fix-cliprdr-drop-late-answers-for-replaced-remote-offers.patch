@@ -5,17 +5,17 @@ Subject: [PATCH] fix(cliprdr): drop late answers for replaced remote offers
 
 Track the remote offer identifier, requested format and outgoing lock on each pending FormatDataRequest in ironrdp-cliprdr and ironrdp-web. Answers are paired in request order, and answers belonging to a replaced remote offer are dropped instead of publishing stale text or attaching stale file lists to a newer lock.
 
-Notify CliprdrBackend via on_stale_format_data_response when a replaced-offer response is dropped so single-slot native backends (Linux and Windows) release their pending slot cleanly without receiving stale data, and prune superseded entries from ironrdp-web pending_remote_requests when a replacing offer arrives or a stale reply is dropped.
+Notify CliprdrBackend via on_stale_format_data_response when a replaced-offer response is dropped so single-slot native backends (Linux and Windows) release their pending slot cleanly without receiving stale data, prune superseded entries from ironrdp-web pending_remote_requests when a replacing offer arrives or a stale reply is dropped, and notify the host immediately via remote_clipboard_offer_callback when a remote FormatList arrives before fetching text or image payloads.
 ---
  .../ironrdp-cliprdr-native/src/linux/mod.rs   | 152 ++++-
  .../src/windows/cliprdr_backend.rs            |   9 +-
  crates/ironrdp-cliprdr/src/backend.rs         |  36 ++
- crates/ironrdp-cliprdr/src/lib.rs             | 137 +++--
+ crates/ironrdp-cliprdr/src/lib.rs             | 137 +++-
  .../ironrdp-testsuite-core/src/clipboard.rs   |  23 +-
- .../clipboard/format_data_correlation.rs      | 283 +++++++++-
- crates/ironrdp-web/src/clipboard.rs           | 522 ++++++++++++++----
- crates/ironrdp-web/src/session.rs             |  16 +
- 8 files changed, 1015 insertions(+), 163 deletions(-)
+ .../clipboard/format_data_correlation.rs      | 283 ++++++++-
+ crates/ironrdp-web/src/clipboard.rs           | 586 ++++++++++++++----
+ crates/ironrdp-web/src/session.rs             |  24 +
+ 8 files changed, 1087 insertions(+), 163 deletions(-)
 
 diff --git a/crates/ironrdp-cliprdr-native/src/linux/mod.rs b/crates/ironrdp-cliprdr-native/src/linux/mod.rs
 index 2ba24d94..4907172b 100644
@@ -892,7 +892,7 @@ index d0667a3d..413806a0 100644
 +    );
 +}
 diff --git a/crates/ironrdp-web/src/clipboard.rs b/crates/ironrdp-web/src/clipboard.rs
-index f9e96e1f..c5eaef67 100644
+index f9e96e1f..024f3a52 100644
 --- a/crates/ironrdp-web/src/clipboard.rs
 +++ b/crates/ironrdp-web/src/clipboard.rs
 @@ -11,7 +11,7 @@
@@ -930,7 +930,7 @@ index f9e96e1f..c5eaef67 100644
  
      ForceClipboardUpdate,
  
-@@ -214,17 +229,26 @@ pub(crate) enum WasmClipboardBackendMessage {
+@@ -214,17 +229,27 @@ pub(crate) enum WasmClipboardBackendMessage {
      },
  }
  
@@ -948,6 +948,7 @@ index f9e96e1f..c5eaef67 100644
      remote_clipboard: ClipboardData,
  
 +    current_remote_offer_id: u64,
++    last_notified_remote_offer_id: u64,
      remote_mapping: HashMap<ClipboardFormatId, String>,
      remote_formats_to_read: Vec<ClipboardFormatId>,
 +    pending_remote_requests: VecDeque<PendingRemoteFormatRequest>,
@@ -958,18 +959,27 @@ index f9e96e1f..c5eaef67 100644
      /// formats have been fetched (or immediately if no text/image formats are present).
      /// This sequences the file list request after other format requests so that the cliprdr
      /// layer can correctly correlate each FormatDataResponse with its FormatDataRequest.
-@@ -256,8 +280,10 @@ impl WasmClipboard {
+@@ -237,6 +262,7 @@ pub(crate) struct WasmClipboard {
+ /// Callbacks, required to interact with JS code from within the backend.
+ pub(crate) struct JsClipboardCallbacks {
+     pub(crate) on_remote_clipboard_changed: js_sys::Function,
++    pub(crate) on_remote_clipboard_offer: Option<js_sys::Function>,
+     pub(crate) on_force_clipboard_update: Option<js_sys::Function>,
+     // File transfer callbacks
+     pub(crate) on_files_available: Option<js_sys::Function>,
+@@ -256,8 +282,11 @@ impl WasmClipboard {
              proxy: message_proxy,
              js_callbacks,
  
 +            current_remote_offer_id: 0,
++            last_notified_remote_offer_id: 0,
              remote_mapping: HashMap::new(),
              remote_formats_to_read: Vec::new(),
 +            pending_remote_requests: VecDeque::new(),
              pending_file_list_paste: None,
          }
      }
-@@ -387,16 +413,10 @@ impl WasmClipboard {
+@@ -387,16 +416,10 @@ impl WasmClipboard {
          self.remote_mapping.clear();
          self.pending_file_list_paste = None;
  
@@ -990,7 +1000,7 @@ index f9e96e1f..c5eaef67 100644
          self.remote_formats_to_read.clear();
  
          // We don't fetch every format. There are two reasons for that:
-@@ -482,16 +502,104 @@ impl WasmClipboard {
+@@ -482,16 +505,122 @@ impl WasmClipboard {
          Ok(self.remote_formats_to_read.last().copied())
      }
  
@@ -1011,12 +1021,30 @@ index f9e96e1f..c5eaef67 100644
 +        }
 +    }
 +
++    fn notify_remote_clipboard_offer(&mut self, offer_id: u64) {
++        self.last_notified_remote_offer_id = offer_id;
++        if let Some(callback) = self.js_callbacks.on_remote_clipboard_offer.as_ref() {
++            #[expect(
++                clippy::as_conversions,
++                clippy::cast_precision_loss,
++                reason = "monotonic clipboard offer IDs stay well below 2^53 within a session"
++            )]
++            if let Err(e) = callback.call1(&JsValue::NULL, &JsValue::from_f64(offer_id as f64)) {
++                error!(error = ?e, offer_id, "Failed to call JS remote clipboard offer callback");
++            }
++        }
++    }
++
 +    fn start_remote_clipboard_offer(
 +        &mut self,
 +        offer_id: u64,
 +        formats: Vec<ClipboardFormat>,
 +    ) -> anyhow::Result<bool> {
 +        self.current_remote_offer_id = offer_id;
++        // Notify the host immediately on FormatList arrival before any FormatDataRequest
++        // round-trip so slow or failed text fetches cannot leave cached local file acceptance
++        // or pending file paste waits alive.
++        self.notify_remote_clipboard_offer(offer_id);
 +        // Prune requests belonging to replaced offers immediately so repeated text -> empty/file-only
 +        // cycles cannot accumulate unbounded entries in `pending_remote_requests`.
 +        self.pending_remote_requests.retain(|req| req.offer_id == offer_id);
@@ -1029,7 +1057,9 @@ index f9e96e1f..c5eaef67 100644
 +                self.request_next_remote_format();
 +                Ok(false)
 +            }
-+            None => {
+             None => {
+-                warn!("Remote returned format data, but no formats were requested");
+-                return Ok(());
 +                // No text/image formats to query. If a file list format was detected,
 +                // trigger it immediately since there's no text/image fetch chain to
 +                // wait for.
@@ -1077,9 +1107,7 @@ index f9e96e1f..c5eaef67 100644
 +                    }
 +                }
 +            }
-             None => {
--                warn!("Remote returned format data, but no formats were requested");
--                return Ok(());
++            None => {
 +                let Some(pending) = self.pending_remote_requests.pop_front() else {
 +                    warn!("Remote returned format data, but no formats were requested");
 +                    return Ok(None);
@@ -1101,7 +1129,7 @@ index f9e96e1f..c5eaef67 100644
              // Format is not available anymore; the rest of the list is still fetched.
              _ if response.is_error() => None,
              ClipboardFormatId::CF_UNICODETEXT => match response.to_unicode_string() {
-@@ -515,62 +623,69 @@ impl WasmClipboard {
+@@ -515,62 +644,69 @@ impl WasmClipboard {
                      None
                  }
              },
@@ -1209,7 +1237,7 @@ index f9e96e1f..c5eaef67 100644
              }
          }
  
-@@ -604,17 +719,9 @@ impl WasmClipboard {
+@@ -604,17 +740,9 @@ impl WasmClipboard {
                  self.proxy
                      .send_cliprdr_message(ClipboardMessage::SendFormatData(message));
              }
@@ -1230,7 +1258,7 @@ index f9e96e1f..c5eaef67 100644
                          // Invalidate any pending browser copy when the new offer has no text or images.
                          if let Err(e) = self.js_callbacks.on_remote_clipboard_changed.call1(
                              &JsValue::NULL,
-@@ -622,27 +729,29 @@ impl WasmClipboard {
+@@ -622,27 +750,29 @@ impl WasmClipboard {
                          ) {
                              error!(error = ?e, "Failed to notify the browser of a non-text clipboard offer");
                          }
@@ -1269,7 +1297,7 @@ index f9e96e1f..c5eaef67 100644
              WasmClipboardBackendMessage::ForceClipboardUpdate => {
                  if let Some(callback) = self.js_callbacks.on_force_clipboard_update.as_mut() {
                      if let Err(e) = callback.call0(&JsValue::NULL) {
-@@ -857,7 +966,8 @@ impl WasmClipboard {
+@@ -857,7 +987,8 @@ impl WasmClipboard {
                  }
              }
              // The following variants are handled directly in the event loop and should never reach here
@@ -1279,7 +1307,7 @@ index f9e96e1f..c5eaef67 100644
              | WasmClipboardBackendMessage::FileContentsResponseSend { .. }
              | WasmClipboardBackendMessage::InitiateFileCopy { .. } => {
                  error!("Outbound file transfer message should not reach WasmClipboard::process_event");
-@@ -921,9 +1031,14 @@ impl CliprdrBackend for WasmClipboardBackend {
+@@ -921,9 +1052,14 @@ impl CliprdrBackend for WasmClipboardBackend {
      }
  
      fn on_remote_copy(&mut self, available_formats: &[ClipboardFormat]) {
@@ -1297,7 +1325,7 @@ index f9e96e1f..c5eaef67 100644
      }
  
      fn on_format_data_request(&mut self, request: FormatDataRequest) {
-@@ -931,7 +1046,30 @@ impl CliprdrBackend for WasmClipboardBackend {
+@@ -931,7 +1067,30 @@ impl CliprdrBackend for WasmClipboardBackend {
      }
  
      fn on_format_data_response(&mut self, response: FormatDataResponse<'_>) {
@@ -1329,7 +1357,15 @@ index f9e96e1f..c5eaef67 100644
      }
  
      fn on_file_contents_request(&mut self, request: FileContentsRequest) {
-@@ -1700,14 +1838,15 @@ mod tests {
+@@ -1239,6 +1398,7 @@ mod tests {
+     fn create_test_callbacks() -> JsClipboardCallbacks {
+         JsClipboardCallbacks {
+             on_remote_clipboard_changed: js_sys::Function::new_no_args(""),
++            on_remote_clipboard_offer: Some(js_sys::Function::new_no_args("")),
+             on_force_clipboard_update: Some(js_sys::Function::new_no_args("")),
+             on_files_available: Some(js_sys::Function::new_no_args("")),
+             on_file_contents_request: Some(js_sys::Function::new_no_args("")),
+@@ -1700,14 +1860,15 @@ mod tests {
  
          let formats = vec![file_list_format(0xC080)];
          clipboard
@@ -1348,7 +1384,7 @@ index f9e96e1f..c5eaef67 100644
          }
      }
  
-@@ -1716,9 +1855,9 @@ mod tests {
+@@ -1716,9 +1877,9 @@ mod tests {
          // When FormatList has text + files, the file format paste should be deferred
          // until all text formats are fetched. Simulate the full chain:
          // 1. RemoteClipboardChanged with text + file
@@ -1360,7 +1396,7 @@ index f9e96e1f..c5eaef67 100644
          let (proxy, mut rx) = create_test_proxy();
          let callbacks = create_test_callbacks();
          let mut clipboard = WasmClipboard::new(proxy, callbacks);
-@@ -1729,34 +1868,40 @@ mod tests {
+@@ -1729,34 +1890,40 @@ mod tests {
              file_list_format(0xC080),
          ];
          clipboard
@@ -1409,7 +1445,7 @@ index f9e96e1f..c5eaef67 100644
          }
      }
  
-@@ -1770,17 +1915,22 @@ mod tests {
+@@ -1770,17 +1937,22 @@ mod tests {
              ClipboardFormat::new(ClipboardFormatId::CF_DIB),
          ];
          clipboard
@@ -1438,7 +1474,7 @@ index f9e96e1f..c5eaef67 100644
              .unwrap();
          let other = if first == ClipboardFormatId::CF_UNICODETEXT {
              ClipboardFormatId::CF_DIB
-@@ -1788,8 +1938,11 @@ mod tests {
+@@ -1788,8 +1960,11 @@ mod tests {
              ClipboardFormatId::CF_UNICODETEXT
          };
          match rx.try_recv() {
@@ -1452,7 +1488,15 @@ index f9e96e1f..c5eaef67 100644
          }
      }
  
-@@ -1975,4 +2128,165 @@ mod tests {
+@@ -1820,6 +1995,7 @@ mod tests {
+         let inert = || JsValue::UNDEFINED.unchecked_into::<js_sys::Function>();
+         JsClipboardCallbacks {
+             on_remote_clipboard_changed: inert(),
++            on_remote_clipboard_offer: None,
+             on_force_clipboard_update: Some(inert()),
+             on_files_available: Some(inert()),
+             on_file_contents_request: Some(inert()),
+@@ -1975,4 +2151,206 @@ mod tests {
  
          assert_eq!(clipboard.remote_formats_to_read, [ClipboardFormatId::CF_UNICODETEXT]);
      }
@@ -1617,12 +1661,103 @@ index f9e96e1f..c5eaef67 100644
 +            );
 +        }
 +    }
++
++    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
++    #[cfg_attr(not(target_arch = "wasm32"), test)]
++    fn remote_text_offer_notifies_immediately_before_format_data_response() {
++        let (mut clipboard, mut rx) = inert_clipboard();
++        assert_eq!(clipboard.last_notified_remote_offer_id, 0);
++
++        // Remote announces text: host offer notification must fire immediately upon FormatList
++        // arrival, before any FormatDataResponse arrives (even while the fetch is slow or pending).
++        let needs_empty = clipboard
++            .start_remote_clipboard_offer(7, vec![ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)])
++            .unwrap();
++        assert!(!needs_empty);
++        assert_eq!(clipboard.last_notified_remote_offer_id, 7);
++        match rx.try_recv() {
++            Ok(RdpInputEvent::ClipboardBackend(WasmClipboardBackendMessage::InitiatePaste { offer_id, format })) => {
++                assert_eq!(offer_id, 7);
++                assert_eq!(format, ClipboardFormatId::CF_UNICODETEXT);
++            }
++            other => panic!("Expected InitiatePaste for offer 7, got: {other:?}"),
++        }
++
++        // Even if the FormatDataResponse later fails (no decoded payload published), the host was
++        // already notified on FormatList arrival.
++        let published = clipboard
++            .process_remote_data_response_inner(
++                Some(7),
++                Some(ClipboardFormatId::CF_UNICODETEXT),
++                FormatDataResponse::new_error(),
++            )
++            .unwrap();
++        assert!(published.is_none());
++        assert_eq!(clipboard.last_notified_remote_offer_id, 7);
++
++        // A follow-up text offer notifies again immediately before its payload is fetched.
++        let needs_empty = clipboard
++            .start_remote_clipboard_offer(8, vec![ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)])
++            .unwrap();
++        assert!(!needs_empty);
++        assert_eq!(clipboard.last_notified_remote_offer_id, 8);
++    }
  }
 diff --git a/crates/ironrdp-web/src/session.rs b/crates/ironrdp-web/src/session.rs
-index 60558bf0..dc64a968 100644
+index 60558bf0..e54a1840 100644
 --- a/crates/ironrdp-web/src/session.rs
 +++ b/crates/ironrdp-web/src/session.rs
-@@ -1357,6 +1357,22 @@ impl iron_remote_desktop::Session for Session {
+@@ -91,6 +91,7 @@ struct SessionBuilderInner {
+     set_cursor_style_callback: Option<js_sys::Function>,
+     set_cursor_style_callback_context: Option<JsValue>,
+     remote_clipboard_changed_callback: Option<js_sys::Function>,
++    remote_clipboard_offer_callback: Option<js_sys::Function>,
+     force_clipboard_update_callback: Option<js_sys::Function>,
+     canvas_resized_callback: Option<js_sys::Function>,
+     // File transfer callbacks
+@@ -161,6 +162,7 @@ impl Default for SessionBuilderInner {
+             set_cursor_style_callback: None,
+             set_cursor_style_callback_context: None,
+             remote_clipboard_changed_callback: None,
++            remote_clipboard_offer_callback: None,
+             force_clipboard_update_callback: None,
+             canvas_resized_callback: None,
+             files_available_callback: None,
+@@ -501,6 +503,9 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
+             |format_list_response_callback: JsValue| {
+                 self.0.borrow_mut().format_list_response_callback = format_list_response_callback.dyn_into::<js_sys::Function>().ok();
+             };
++            |remote_clipboard_offer_callback: JsValue| {
++                self.0.borrow_mut().remote_clipboard_offer_callback = remote_clipboard_offer_callback.dyn_into::<js_sys::Function>().ok();
++            };
+             |print_job_stream_callbacks: JsValue| {
+                 let mut inner = self.0.borrow_mut();
+                 match parse_print_job_stream_callbacks(print_job_stream_callbacks) {
+@@ -576,6 +581,7 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
+             set_cursor_style_callback,
+             set_cursor_style_callback_context,
+             remote_clipboard_changed_callback,
++            remote_clipboard_offer_callback,
+             force_clipboard_update_callback,
+             files_available_callback,
+             file_contents_request_callback,
+@@ -623,6 +629,7 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
+                 .clone()
+                 .context("set_cursor_style_callback_context missing")?;
+             remote_clipboard_changed_callback = inner.remote_clipboard_changed_callback.clone();
++            remote_clipboard_offer_callback = inner.remote_clipboard_offer_callback.clone();
+             force_clipboard_update_callback = inner.force_clipboard_update_callback.clone();
+             files_available_callback = inner.files_available_callback.clone();
+             file_contents_request_callback = inner.file_contents_request_callback.clone();
+@@ -731,6 +738,7 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
+                 clipboard::WasmClipboardMessageProxy::new(input_events_tx.clone()),
+                 clipboard::JsClipboardCallbacks {
+                     on_remote_clipboard_changed: callback,
++                    on_remote_clipboard_offer: remote_clipboard_offer_callback,
+                     on_force_clipboard_update: force_clipboard_update_callback,
+                     on_files_available: files_available_callback,
+                     on_file_contents_request: file_contents_request_callback,
+@@ -1357,6 +1365,22 @@ impl iron_remote_desktop::Session for Session {
  
                              // Handle messages that need direct cliprdr access
                              match event {

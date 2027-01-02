@@ -85,6 +85,10 @@ export interface ClipboardComponent {
 export interface ClipboardProvider {
     onUploadStarted?: () => void
     onUploadFinished?: () => void
+    getFormatListCoordinator?: () => {
+        cancelQueuedClipboard?: () => void
+        setClipboardSendAllowed?: (allowed: (() => boolean) | null) => void
+    } | null
 }
 
 export interface ClipboardSetUp {
@@ -126,12 +130,16 @@ export function setUpClipboard (
     // view only keep the clipboard out: nothing goes either way.
     const applied: ClipboardMode = typeof stop === 'function' && typeof resume === 'function' && stop !== own &&
         typeof ui.setClipboardPaused === 'function' ? mode : 'off'
+    provider.getFormatListCoordinator?.()?.setClipboardSendAllowed?.(() => applied === 'both' && sending())
     provider.onUploadFinished = () => {
         if (sending()) {
             resume?.call(provider)
         }
     }
-    const stopSending = () => stop?.call(provider)
+    const stopSending = () => {
+        provider.getFormatListCoordinator?.()?.cancelQueuedClipboard?.()
+        stop?.call(provider)
+    }
     if (applied !== 'both') {
         stopSending()
     }

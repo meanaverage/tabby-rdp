@@ -71,6 +71,8 @@ interface FormatListOffer {
     readonly id: number
     readonly kind: 'clipboard' | 'files'
     readonly answered: Promise<FormatListOutcome>
+    readonly queued?: boolean
+    isSent? (): boolean
     markTimedOut (): void
     cancelIfUnsent (): void
 }
@@ -90,10 +92,13 @@ interface FormatListCoordinator {
     onSynchronized (listener: () => void): () => void
     onAnnouncement (listener: (kind: 'clipboard' | 'files', id: number) => void): () => void
     onRemoteClipboardChanged? (listener: () => void): () => void
+    cancelQueuedClipboard? (): void
+    setClipboardSendAllowed? (allowed: (() => boolean) | null): void
     takeLastManualClipboardOffer (): FormatListOffer | null
 }
 
 const MAX_OUTSTANDING_OFFERS = 64
+const LOCAL_FILE_RESPONSE_TIMEOUT_MS = 10_000
 
 interface LocalEntry {
     readonly id: number
@@ -104,7 +109,9 @@ interface LocalEntry {
     readonly answered: Promise<FormatListOutcome>
     resolve: (outcome: FormatListOutcome) => void
     settled: boolean
+    sent: boolean
     timedOut: boolean
+    replyTimer?: ReturnType<typeof setTimeout>
 }
 
 /**
@@ -140,6 +147,14 @@ class LocalFormatListCoordinator implements FormatListCoordinator {
         return null
     }
 
+    cancelQueuedClipboard (): void {
+        if (this.queued?.kind === 'clipboard') {
+            const dropped = this.queued
+            this.queued = null
+            this.settle(dropped, 'superseded')
+        }
+    }
+
     registerSentClipboard (): FormatListOffer {
         const entry = this.createEntry('clipboard')
         this.supersedePending()
@@ -165,6 +180,7 @@ class LocalFormatListCoordinator implements FormatListCoordinator {
         if (!answered) {
             return null
         }
+        this.clearReplyTimer(answered)
         const alreadySettled = answered.settled
         this.settle(answered, ok ? 'accepted' : 'refused')
         if (this.outstanding.length === 0) {
@@ -181,6 +197,7 @@ class LocalFormatListCoordinator implements FormatListCoordinator {
 
     reset (): void {
         for (const entry of this.outstanding.splice(0)) {
+            this.clearReplyTimer(entry)
             this.settle(entry, 'superseded')
         }
         if (this.queued) {
@@ -192,10 +209,17 @@ class LocalFormatListCoordinator implements FormatListCoordinator {
         this.overflowed = false
     }
 
+    private clearReplyTimer (entry: LocalEntry): void {
+        if (entry.replyTimer !== undefined) {
+            clearTimeout(entry.replyTimer)
+            entry.replyTimer = undefined
+        }
+    }
+
     private createEntry (kind: 'clipboard' | 'files', owner?: unknown, send?: () => void, onSendFailure?: (error: unknown) => void): LocalEntry {
         let resolve!: (outcome: FormatListOutcome) => void
         const answered = new Promise<FormatListOutcome>(r => { resolve = r })
-        return { id: ++this.seq, kind, owner, send, onSendFailure, answered, resolve, settled: false, timedOut: false }
+        return { id: ++this.seq, kind, owner, send, onSendFailure, answered, resolve, settled: false, sent: false, timedOut: false }
     }
 
     private wrap (entry: LocalEntry): FormatListOffer {
@@ -203,6 +227,7 @@ class LocalFormatListCoordinator implements FormatListCoordinator {
             id: entry.id,
             kind: entry.kind,
             answered: entry.answered,
+            isSent: () => entry.sent,
             markTimedOut: () => this.markTimedOut(entry),
             cancelIfUnsent: () => {
                 if (this.queued === entry) {
@@ -238,11 +263,13 @@ class LocalFormatListCoordinator implements FormatListCoordinator {
         if (!inOutstanding && !isQueued) {
             return
         }
+        this.clearReplyTimer(entry)
         entry.timedOut = true
         this.desynchronized = true
         if (isQueued) {
             this.queued = null
             for (const pending of this.outstanding) {
+                this.clearReplyTimer(pending)
                 pending.timedOut = true
             }
         }
@@ -250,15 +277,23 @@ class LocalFormatListCoordinator implements FormatListCoordinator {
     }
 
     private pushOutstanding (entry: LocalEntry): void {
+        entry.sent = true
         if (this.outstanding.length >= MAX_OUTSTANDING_OFFERS) {
             const dropped = this.outstanding.shift()
             if (dropped) {
+                this.clearReplyTimer(dropped)
                 this.settle(dropped, 'superseded')
             }
             this.overflowed = true
             this.desynchronized = true
         }
         this.outstanding.push(entry)
+        if (entry.kind === 'files') {
+            entry.replyTimer = setTimeout(() => {
+                entry.replyTimer = undefined
+                this.markTimedOut(entry)
+            }, LOCAL_FILE_RESPONSE_TIMEOUT_MS)
+        }
     }
 
     private dispatchSync (entry: LocalEntry): void {
@@ -266,6 +301,7 @@ class LocalFormatListCoordinator implements FormatListCoordinator {
         try {
             entry.send?.()
         } catch (err) {
+            this.clearReplyTimer(entry)
             const idx = this.outstanding.indexOf(entry)
             if (idx >= 0) {
                 this.outstanding.splice(idx, 1)
@@ -304,6 +340,8 @@ interface ContentsRequest {
     flags: number
     position: number
     size: number
+    dataId?: number
+    offerId?: number
 }
 
 /**
@@ -317,6 +355,7 @@ interface Reading {
     bytes: number
     since: number | null
     number: number | null
+    tagged: boolean
 }
 
 /**
@@ -327,6 +366,7 @@ interface Reading {
 interface Served {
     streamId: number
     reading: Reading | null
+    tagged: boolean
 }
 
 /** FILECONTENTS_SIZE and FILECONTENTS_RANGE: a file's size, or part of what is in it. */
@@ -785,6 +825,7 @@ export function createDesktopToast (text: string, actions: { label: string, run:
  * asked each time, since the settings can narrow them while connected. Messages show as a small bar over the desktop.
  */
 export class FileTransfer {
+    private static readonly MAX_OFFER_REASONS = 32
     readonly provider: any
     private toastEl: HTMLElement | null = null
     private toastTimer: ReturnType<typeof setTimeout> | undefined
@@ -801,9 +842,14 @@ export class FileTransfer {
         cancel: (reason: PasteRejectReason) => void
         aborted: Promise<FormatListOutcome>
         pasting: boolean
+        awaitingAnswer: boolean
     } | null = null
-    /** Why a file offer failed to be accepted, keyed by offerId for accurate service logging. */
+    /** Why a file offer failed to be accepted, keyed by offerId for accurate service logging (bounded). */
     private readonly offerReasons = new Map<number, PasteRejectReason>()
+    /** Why the last manual text broadcast in clipboardAnswered() returned false, if any. */
+    private lastClipboardReason: PasteRejectReason | undefined = undefined
+    /** True when the provider emitted 'upload-dispatched' synchronously during send(). */
+    private uploadDispatchedInSend = false
     /** Why the last pasteClipboardFiles() returned 'failed'. */
     private failedPasteReason: FailedPasteReason = 'failed'
     /**
@@ -979,6 +1025,7 @@ export class FileTransfer {
             }
         }
         this.provider.on?.('upload-dispatched', (_ids: unknown, dropped: any[]) => {
+            this.uploadDispatchedInSend = true
             if (Array.isArray(dropped)) {
                 this.activateSent(dropped)
             }
@@ -1104,11 +1151,13 @@ export class FileTransfer {
         this.activePaste = null
         this.currentOffer?.cancel('superseded')
         this.cancelQueuedLocalUpload()
+        this.syncCoordinatorSubscription()?.cancelQueuedClipboard?.()
         this.waiting.splice(0).forEach(request => this.refuse(request))
         try {
             if (this.provider.isUploadInProgress?.()) {
                 this.provider.failPendingUpload?.('this computer\'s clipboard doesn\'t go to this desktop any more')
             }
+            this.provider.clearUploadSnapshots?.()
             this.provider.retainedFiles = undefined
         } catch (e: any) {
             this.log(`files: offered files not taken back: ${e?.message ?? e}`)
@@ -1124,19 +1173,50 @@ export class FileTransfer {
         }
     }
 
-    /** Invalidates cached file acceptance after an incoming remote clipboard change (including text-only copies). */
+    /**
+     * Invalidates cached file acceptance and cancels any still-pending file paste wait after an incoming
+     * remote clipboard FormatList (including text-only copies), so a stale reply cannot send Ctrl+V onto
+     * the remote's new content.
+     */
     remoteClipboardChanged (): void {
         this.activePaste = null
+        if (this.currentOffer && (this.currentOffer.pasting || this.currentOffer.awaitingAnswer)) {
+            this.currentOffer.cancel('superseded')
+        }
+    }
+
+    /** Resolves the immutable file list serving `request` (matching provider lock/offer snapshots when available). */
+    private resolveSentEntries (request: ContentsRequest): readonly any[] | undefined {
+        if (typeof this.provider.getUploadFilesForRequest === 'function'
+            && (request.dataId !== undefined || request.offerId !== undefined)) {
+            return this.provider.getUploadFilesForRequest(request)
+        }
+        return this.sent
     }
 
     /** Switches FileTransfer's active serving list to `entries` once that offer actually goes onto the wire. */
     private activateSent (entries: any[]): void {
+        const snapshotAware = typeof this.provider.getUploadFilesForRequest === 'function'
         this.sent = entries
-        this.disk = Promise.resolve()
-        this.served.forEach(served => this.fail(served.streamId))
-        this.served.clear()
-        this.dropReading(r => r.since !== null)
-        this.waiting.splice(0).forEach(request => this.fail(request.streamId))
+        if (!snapshotAware) {
+            this.disk = Promise.resolve()
+        }
+        for (const [number, served] of [...this.served]) {
+            if (!snapshotAware || !served.tagged) {
+                this.served.delete(number)
+                this.fail(served.streamId)
+            }
+        }
+        this.dropReading(r => r.since !== null && (!snapshotAware || !r.tagged))
+        const keep: ContentsRequest[] = []
+        for (const request of this.waiting.splice(0)) {
+            if (snapshotAware && (request.dataId !== undefined || request.offerId !== undefined)) {
+                keep.push(request)
+            } else {
+                this.fail(request.streamId)
+            }
+        }
+        this.waiting.push(...keep)
         this.unanswered = false
     }
 
@@ -1199,6 +1279,12 @@ export class FileTransfer {
                     }),
                 )
             }
+            if (typeof coordinator.setClipboardSendAllowed === 'function') {
+                coordinator.setClipboardSendAllowed(() => this.goesThere())
+                this.unsubscribeCoordinator.push(() => {
+                    coordinator.setClipboardSendAllowed?.(null)
+                })
+            }
         }
         return coordinator
     }
@@ -1225,6 +1311,26 @@ export class FileTransfer {
     /** Why the specified offer was not accepted, if recorded. */
     outcomeReason (offerId?: number): PasteRejectReason | undefined {
         return offerId !== undefined ? this.offerReasons.get(offerId) : undefined
+    }
+
+    /** Why the last manual text broadcast in clipboardAnswered() returned false, if recorded. */
+    lastClipboardOutcomeReason (): PasteRejectReason | undefined {
+        return this.lastClipboardReason
+    }
+
+    private recordOfferReason (offerId: number, reason: PasteRejectReason, overwrite = false): void {
+        if (!overwrite && this.offerReasons.has(offerId)) {
+            return
+        }
+        this.offerReasons.delete(offerId)
+        this.offerReasons.set(offerId, reason)
+        while (this.offerReasons.size > FileTransfer.MAX_OFFER_REASONS) {
+            const oldest = this.offerReasons.keys().next().value
+            if (oldest === undefined) {
+                break
+            }
+            this.offerReasons.delete(oldest)
+        }
     }
 
     /** Why the last pasteClipboardFiles() returned 'failed'. */
@@ -1322,7 +1428,7 @@ export class FileTransfer {
         // The remote is pulling the files: the provider is told so first, as its own handler does, whether this
         // request is answered at once, waits its turn or is refused. Its watchdogs fail a paste once the remote has
         // asked it for nothing for a minute, and a request waiting its turn here (see next) hasn't reached it.
-        this.provider.acknowledgePaste?.()
+        this.provider.acknowledgePaste?.(request)
         // A read the provider dropped long ago no longer holds its stream (see READ_EXPIRES).
         this.expire()
         if (this.reading.some(r => r.streamId === request.streamId) || this.waiting.some(r => r.streamId === request.streamId)) {
@@ -1378,7 +1484,8 @@ export class FileTransfer {
                 continue
             }
             this.flow?.spend(bytes)
-            const reading: Reading = { streamId: request.streamId, bytes, since: null, number: null }
+            const tagged = request.dataId !== undefined || request.offerId !== undefined
+            const reading: Reading = { streamId: request.streamId, bytes, since: null, number: null, tagged }
             this.reading.push(reading)
             this.fetch(request, reading)
         }
@@ -1391,13 +1498,13 @@ export class FileTransfer {
      * network folder holds up the transfer, not Tabby's window. The browser reads files dropped or picked by itself.
      */
     private fetch (request: ContentsRequest, reading: Reading): void {
-        const file = this.sent[request.index]?.file
+        const entries = this.resolveSentEntries(request)
+        const file = entries?.[request.index]?.file
         if (!(file instanceof DiskFile)) {
             reading.since = Date.now()
             this.read(request, reading)
             return
         }
-        const sent = this.sent
         const start = request.position
         const end = request.position + request.size
         const part = this.disk.then(() => file.read(start, end))
@@ -1407,9 +1514,9 @@ export class FileTransfer {
             if (this.disposed) {
                 return
             }
-            if (sent !== this.sent) {
-                // For the files another offer has replaced since, as those still waiting were (see send): the remote
-                // gets an error, and the room the read took goes back now that it is over, not before.
+            if (this.resolveSentEntries(request) !== entries) {
+                // For the files whose offer or lock was replaced/unlocked since, as those still waiting were: the
+                // remote gets an error, and the room the read took goes back now that it is over, not before.
                 this.fail(request.streamId, reading)
             } else {
                 answer()
@@ -1503,12 +1610,21 @@ export class FileTransfer {
      */
     private read (request: ContentsRequest, reading: Reading | null = null): void {
         const number = ++this.numbered
-        this.served.set(number, { streamId: request.streamId, reading })
+        const tagged = request.dataId !== undefined || request.offerId !== undefined
+        this.served.set(number, { streamId: request.streamId, reading, tagged })
         if (reading) {
             reading.number = number
         }
         try {
-            this.serve({ streamId: number, index: request.index, flags: request.flags, position: request.position, size: request.size })
+            this.serve({
+                streamId: number,
+                index: request.index,
+                flags: request.flags,
+                position: request.position,
+                size: request.size,
+                ...(request.dataId !== undefined ? { dataId: request.dataId } : {}),
+                ...(request.offerId !== undefined ? { offerId: request.offerId } : {}),
+            })
         } catch (e: any) {
             // Not answered yet, if it is still among those handed over (the provider can answer first, then throw).
             if (this.served.has(number)) {
@@ -1634,11 +1750,16 @@ export class FileTransfer {
                 }
             } else {
                 // Upgraded Patch 0088 providers emit 'upload-dispatched' at wire-dispatch time to switch `sent`.
-                // FreeRDP and mock providers dispatch immediately.
-                if (!this.provider.defersUploadActivation) {
-                    this.activateSent(entries)
+                // FreeRDP and mock providers dispatch synchronously and activate immediately if not emitted.
+                this.uploadDispatchedInSend = false
+                let upload: any
+                let dispatchedByProvider = false
+                try {
+                    upload = this.provider.uploadFiles(entries)
+                    dispatchedByProvider = this.uploadDispatchedInSend
+                } finally {
+                    this.uploadDispatchedInSend = false
                 }
-                const upload = this.provider.uploadFiles(entries)
                 if (this.lastInitError !== undefined) {
                     // sendInitiateFileCopy threw before anything went on the wire (RdpFileTransferProvider already
                     // emitted 'error' and rejected completion). Leave no queue entry and swallow the rejection.
@@ -1646,6 +1767,9 @@ export class FileTransfer {
                     this.lastLocalFileOffer = null
                     upload?.completion?.catch(() => undefined)
                     return null
+                }
+                if (!dispatchedByProvider && (this.generationFiltered || !this.provider.defersUploadActivation)) {
+                    this.activateSent(entries)
                 }
                 if (this.generationFiltered) {
                     offer = this.createFreeRDPOffer()
@@ -1674,9 +1798,7 @@ export class FileTransfer {
                 }
                 cancelled = true
                 offer.cancelIfUnsent()
-                if (!this.offerReasons.has(offerId)) {
-                    this.offerReasons.set(offerId, reason)
-                }
+                this.recordOfferReason(offerId, reason)
                 if (this.activePaste?.offerId === offerId) {
                     this.activePaste = null
                 }
@@ -1685,7 +1807,7 @@ export class FileTransfer {
                 }
                 resolveAborted(reason === 'superseded' ? 'superseded' : 'failed')
             }
-            this.currentOffer = { id: offerId, offer, cancel: cancelOffer, aborted, pasting }
+            this.currentOffer = { id: offerId, offer, cancel: cancelOffer, aborted, pasting, awaitingAnswer: false }
             offer.answered.then(outcome => {
                 if (outcome === 'accepted') {
                     if (!cancelled && this.activePaste?.offerId === offerId) {
@@ -1693,9 +1815,7 @@ export class FileTransfer {
                     }
                     return
                 }
-                if (!this.offerReasons.has(offerId)) {
-                    this.offerReasons.set(offerId, outcome === 'refused' ? 'refused' : outcome === 'superseded' ? 'superseded' : 'failed')
-                }
+                this.recordOfferReason(offerId, outcome === 'refused' ? 'refused' : outcome === 'superseded' ? 'superseded' : 'failed')
                 if (this.activePaste?.offerId === offerId) {
                     this.activePaste = null
                 }
@@ -1705,6 +1825,10 @@ export class FileTransfer {
             const myCancel = cancelOffer
             return completion.then(
                 () => {
+                    if (this.currentOffer?.id === offerId) {
+                        this.currentOffer = null
+                    }
+                    this.offerReasons.delete(offerId)
                     if (!cancelled && !this.disposed) {
                         this.log('files: pasted on the remote')
                         this.toast(`Copied ${plural(count, 'file')} to the remote desktop${note}`)
@@ -1737,6 +1861,7 @@ export class FileTransfer {
         if (!entry) {
             return Promise.resolve(false)
         }
+        entry.awaitingAnswer = true
         return new Promise<boolean>(resolve => {
             let done = false
             const finish = (ok: boolean) => {
@@ -1751,7 +1876,7 @@ export class FileTransfer {
                 if (done) {
                     return
                 }
-                this.offerReasons.set(entry.id, 'timeout')
+                this.recordOfferReason(entry.id, 'timeout', true)
                 entry.offer.markTimedOut()
                 entry.cancel('timeout')
                 // Release upload monitoring suppression and disarm the 60s paste-ack watchdog so text clipboard
@@ -1769,9 +1894,7 @@ export class FileTransfer {
                 if (outcome === 'accepted') {
                     finish(true)
                 } else {
-                    if (!this.offerReasons.has(entry.id)) {
-                        this.offerReasons.set(entry.id, outcome === 'refused' ? 'refused' : outcome === 'superseded' ? 'superseded' : 'failed')
-                    }
+                    this.recordOfferReason(entry.id, outcome === 'refused' ? 'refused' : outcome === 'superseded' ? 'superseded' : 'failed')
                     finish(false)
                 }
             })
@@ -1780,10 +1903,12 @@ export class FileTransfer {
 
     /**
      * Resolves with the remote's answer to the text/image clipboard announcement just sent by sendClipboardData():
-     * true if accepted or timed out (pasting text continues), false if refused or superseded. Call after
-     * sendClipboardData() resolves so a failed clipboard read creates no answer to wait for.
+     * true if accepted (or timed out after already being sent directly on the wire), false if refused, superseded,
+     * failed to send, or unconfirmed after queueing behind a file offer. Call after sendClipboardData() resolves so
+     * a failed clipboard read creates no answer to wait for.
      */
     clipboardAnswered (timeoutMs = OFFER_WAIT): Promise<boolean> {
+        this.lastClipboardReason = undefined
         const coordinator = this.syncCoordinatorSubscription()
         let offer: FormatListOffer | null = null
         if (coordinator) {
@@ -1795,8 +1920,10 @@ export class FileTransfer {
         if (!offer) {
             return Promise.resolve(true)
         }
+        const wasQueued = !!offer.queued
         return new Promise<boolean>(resolve => {
             let done = false
+            let timer: ReturnType<typeof setTimeout> | undefined
             const finish = (ok: boolean) => {
                 if (done) {
                     return
@@ -1805,12 +1932,43 @@ export class FileTransfer {
                 clearTimeout(timer)
                 resolve(ok)
             }
-            const timer = setTimeout(() => {
+            const onTimeout = () => {
+                if (done) {
+                    return
+                }
+                if (wasQueued && offer!.isSent?.() === false) {
+                    // Timed out while still queued behind a file offer: release the stuck file offer so this
+                    // text announcement dispatches now, and wait for the deferred send to succeed and be
+                    // acknowledged before authorizing Ctrl+V (failing cleanly if it fails or stays unconfirmed).
+                    offer!.markTimedOut()
+                    if (!done) {
+                        timer = setTimeout(() => {
+                            if (done) {
+                                return
+                            }
+                            offer!.markTimedOut()
+                            this.lastClipboardReason = 'timeout'
+                            finish(false)
+                        }, timeoutMs)
+                    }
+                    return
+                }
                 offer!.markTimedOut()
-                finish(true)
-            }, timeoutMs)
+                if (wasQueued) {
+                    this.lastClipboardReason = 'timeout'
+                    finish(false)
+                } else {
+                    finish(true)
+                }
+            }
+            timer = setTimeout(onTimeout, timeoutMs)
             offer!.answered.then(outcome => {
-                finish(outcome === 'accepted' || outcome === 'failed')
+                if (outcome === 'accepted') {
+                    finish(true)
+                } else {
+                    this.lastClipboardReason = outcome === 'refused' ? 'refused' : outcome === 'superseded' ? 'superseded' : 'failed'
+                    finish(false)
+                }
             })
         })
     }
@@ -2013,6 +2171,7 @@ export class FileTransfer {
         this.activePaste = null
         this.currentOffer?.cancel('superseded')
         this.currentOffer = null
+        this.offerReasons.clear()
         this.cancelQueuedLocalUpload()
         this.activeLocalOffer = null
         this.localCoordinator?.reset()

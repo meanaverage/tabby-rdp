@@ -74,6 +74,8 @@ export function freeRDPFileProvider (
     return class extends Base {
         /** FormatList responses are already serialized in the helper and filtered to the latest local generation. */
         readonly generationFiltered = true
+        /** FreeRDP dispatches its IPC file offer synchronously inside sendInitiateFileCopy(). */
+        readonly defersUploadActivation = false
         private localGeneration = 0
         private remoteGeneration = 0
         private requests = new Map<number, number>()
