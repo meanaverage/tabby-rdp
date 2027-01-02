@@ -1,0 +1,1276 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: meanaverage <18336095+meanaverage@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 20:51:36 -0800
+Subject: [PATCH] fix(cliprdr): drop late answers for replaced remote offers
+
+Track the remote offer identifier, requested format and outgoing lock on each pending FormatDataRequest in ironrdp-cliprdr and ironrdp-web. Answers are paired in request order, and answers belonging to a replaced remote offer are dropped instead of publishing stale text or attaching stale file lists to a newer lock.
+---
+ crates/ironrdp-cliprdr/src/backend.rs         |  23 +
+ crates/ironrdp-cliprdr/src/lib.rs             | 132 +++--
+ .../ironrdp-testsuite-core/src/clipboard.rs   |  23 +-
+ .../clipboard/format_data_correlation.rs      | 191 ++++++-
+ crates/ironrdp-web/src/clipboard.rs           | 472 ++++++++++++++----
+ crates/ironrdp-web/src/session.rs             |  16 +
+ 6 files changed, 698 insertions(+), 159 deletions(-)
+
+diff --git a/crates/ironrdp-cliprdr/src/backend.rs b/crates/ironrdp-cliprdr/src/backend.rs
+index 26774df9..f928ecba 100644
+--- a/crates/ironrdp-cliprdr/src/backend.rs
++++ b/crates/ironrdp-cliprdr/src/backend.rs
+@@ -129,6 +129,15 @@ pub trait CliprdrBackend: AsAny + core::fmt::Debug + Send {
+     /// It stops before the first name longer than 1024 UTF-16 code units or ANSI bytes, excluding the terminator.
+     fn on_remote_copy(&mut self, available_formats: &[ClipboardFormat]);
+ 
++    /// Processes a remote clipboard format list together with its monotonic offer identifier.
++    ///
++    /// Backends that correlate later responses with the offer that produced them can override
++    /// this method; by default it delegates to [`Self::on_remote_copy`].
++    fn on_remote_copy_with_offer(&mut self, offer_id: u64, available_formats: &[ClipboardFormat]) {
++        let _ = offer_id;
++        self.on_remote_copy(available_formats);
++    }
++
+     /// Processes remote's request to send format data.
+     ///
+     /// Called by [crate::Cliprdr] when server requests data to be copied from the client clipboard.
+@@ -145,6 +154,20 @@ pub trait CliprdrBackend: AsAny + core::fmt::Debug + Send {
+     /// set to `true`.
+     fn on_format_data_response(&mut self, response: FormatDataResponse<'_>);
+ 
++    /// Like [`Self::on_format_data_response`], carrying the offer identifier and format ID of
++    /// the request this response answers.
++    ///
++    /// By default it delegates to [`Self::on_format_data_response`].
++    fn on_format_data_response_for_request(
++        &mut self,
++        offer_id: u64,
++        format: ClipboardFormatId,
++        response: FormatDataResponse<'_>,
++    ) {
++        let _ = (offer_id, format);
++        self.on_format_data_response(response);
++    }
++
+     /// Processes remote's request to send file contents.
+     ///
+     /// Called by [crate::Cliprdr] when server requests file contents to be copied from the client
+diff --git a/crates/ironrdp-cliprdr/src/lib.rs b/crates/ironrdp-cliprdr/src/lib.rs
+index 3a204b43..97b16000 100644
+--- a/crates/ironrdp-cliprdr/src/lib.rs
++++ b/crates/ironrdp-cliprdr/src/lib.rs
+@@ -40,12 +40,20 @@ pub(crate) enum CliprdrState {
+ /// A FormatDataRequest sent to the remote and not yet answered.
+ #[derive(Debug, Clone, Copy)]
+ struct PendingFormatDataRequest {
++    /// Monotonic identifier of the remote FormatList active when the request was sent.
++    /// A response belonging to an offer that has since been replaced is dropped so it
++    /// cannot be mistaken for a newer copy's answer or attached to a newer lock.
++    offer_id: u64,
++    /// The format ID requested.
++    format: ClipboardFormatId,
+     /// Whether this was a request for the remote's file list, decided when the
+     /// request was sent. The response carries no format ID, and a FormatList
+     /// arriving in between can change or drop the file list format, so the
+     /// response is classified by what was requested, not by the state at
+     /// response time.
+     is_file_list: bool,
++    /// The outgoing clipboard lock active for that offer when the request was sent, if any.
++    lock_id: Option<u32>,
+ }
+ 
+ /// [MS-RDPECLIP] 2.2.5.3 / 2.2.5.4 - Tracks state of a file contents transfer
+@@ -487,6 +495,9 @@ pub struct Cliprdr<R: Role> {
+     /// [`MAX_PENDING_FORMAT_DATA_REQUESTS`] bounds one that doesn't.
+     pending_format_data_requests: VecDeque<PendingFormatDataRequest>,
+ 
++    /// Monotonic identifier incremented on every incoming remote FormatList.
++    remote_offer_id: u64,
++
+     /// Stores the local file list when initiating a file copy operation.
+     /// Set by initiate_file_copy(), used to respond to FormatDataRequest.
+     local_file_list: Option<PackedFileList>,
+@@ -654,6 +665,7 @@ impl<R: Role> Cliprdr<R> {
+             state: CliprdrState::Initialization,
+             capabilities: Capabilities::new(ClipboardProtocolVersion::V2, flags),
+             pending_format_data_requests: VecDeque::new(),
++            remote_offer_id: 0,
+             local_file_list: None,
+             local_file_list_format_id: None,
+             local_drop_effect_format_id: None,
+@@ -800,11 +812,12 @@ impl<R: Role> Cliprdr<R> {
+         }
+ 
+         // Clear any previous remote clipboard state since new content is available
++        self.remote_offer_id = self.remote_offer_id.wrapping_add(1);
+         self.remote_file_list = None;
+         self.remote_file_list_format_id = None;
+         // Requests already sent are still answered, in order, after a new
+-        // FormatList — so pending requests are kept, not cleared, or their
+-        // responses would pair with the wrong request.
++        // FormatList — so pending requests are kept, not cleared, and tagged with
++        // their offer_id so late answers for replaced offers are dropped cleanly.
+ 
+         // [MS-RDPECLIP] 2.2.4.2 - Expire locks when clipboard changes
+         // Locks enter grace period with activity-based timeout
+@@ -858,7 +871,7 @@ impl<R: Role> Cliprdr<R> {
+                 // MAX_FORMAT_NAME_LENGTH, leaves the remote clipboard with nothing to paste here; the
+                 // channel goes on with the next copy.
+                 warn!(%error, "Refusing the remote format list");
+-                self.backend.on_remote_copy(&[]);
++                self.backend.on_remote_copy_with_offer(self.remote_offer_id, &[]);
+ 
+                 return Ok(vec![into_cliprdr_message(ClipboardPdu::FormatListResponse(
+                     FormatListResponse::Fail,
+@@ -867,7 +880,7 @@ impl<R: Role> Cliprdr<R> {
+         }};
+ 
+         // Notify backend of available formats
+-        self.backend.on_remote_copy(&formats);
++        self.backend.on_remote_copy_with_offer(self.remote_offer_id, &formats);
+ 
+         // [MS-RDPECLIP] 1.3.1.2 - Detect if FormatList contains FileGroupDescriptorW by name.
+         // [MS-RDPECLIP] 1.3.2.2.3 - "The Local Clipboard Owner first requests the list of files
+@@ -999,6 +1012,35 @@ impl<R: Role> Cliprdr<R> {
+         Ok(pdus.into_iter().map(into_cliprdr_message).collect::<Vec<_>>().into())
+     }
+ 
++    /// Returns the monotonic identifier of the latest remote `FormatList` offer.
++    pub fn remote_offer_id(&self) -> u64 {
++        self.remote_offer_id
++    }
++
++    /// Initiates a paste only if `offer_id` is still the latest remote `FormatList`.
++    ///
++    /// Returns an empty message list when a newer remote offer has already arrived
++    /// while the request was queued between the backend and the channel.
++    pub fn initiate_paste_for_offer(
++        &mut self,
++        requested_format: ClipboardFormatId,
++        offer_id: u64,
++    ) -> PduResult<CliprdrSvcMessages<R>> {
++        self.require_ready("initiate_paste_for_offer")?;
++
++        if offer_id != self.remote_offer_id {
++            debug!(
++                request_offer = offer_id,
++                current_offer = self.remote_offer_id,
++                format_id = ?requested_format,
++                "Skipping paste request for a replaced remote clipboard offer"
++            );
++            return Ok(Vec::new().into());
++        }
++
++        self.initiate_paste(requested_format)
++    }
++
+     /// Takes `&mut self` because it tracks `pending_format_data_requests` for response correlation.
+     ///
+     /// If too many requests are already unanswered (a peer that stopped
+@@ -1014,17 +1056,26 @@ impl<R: Role> Cliprdr<R> {
+                 format_id = ?requested_format,
+                 "Not sending paste: too many unanswered format data requests; failing it locally"
+             );
+-            self.backend
+-                .on_format_data_response(OwnedFormatDataResponse::new_error());
++            self.backend.on_format_data_response_for_request(
++                self.remote_offer_id,
++                requested_format,
++                OwnedFormatDataResponse::new_error(),
++            );
+             return Ok(Vec::new().into());
+         }
+ 
+         // When user initiates paste, send format data request to server, and expect to
+         // receive response with contents via `FormatDataResponse` PDU.
+-        // Track the request so we can correlate the response correctly.
++        // Track the request's offer, format and lock so we can correlate the response
++        // and drop late answers belonging to replaced offers.
+         let is_file_list = Some(requested_format) == self.remote_file_list_format_id;
+-        self.pending_format_data_requests
+-            .push_back(PendingFormatDataRequest { is_file_list });
++        let lock_id = is_file_list.then_some(self.current_lock_id).flatten();
++        self.pending_format_data_requests.push_back(PendingFormatDataRequest {
++            offer_id: self.remote_offer_id,
++            format: requested_format,
++            is_file_list,
++            lock_id,
++        });
+ 
+         if is_file_list {
+             trace!(format_id = ?requested_format, "User initiated paste for FileGroupDescriptorW");
+@@ -1914,17 +1965,29 @@ impl<R: Role> SvcProcessor for Cliprdr<R> {
+             }
+             ClipboardPdu::FormatDataResponse(response) => {
+                 // Correlate this response with the oldest unanswered FormatDataRequest.
+-                // Only intercept as a file list if the request was for the file list format;
+-                // forward all other responses (text, images, etc.) to the backend.
+-                let is_file_list_response = self
+-                    .pending_format_data_requests
+-                    .pop_front()
+-                    .is_some_and(|request| request.is_file_list);
+-
+-                if is_file_list_response {
++                // Drop responses with no pending request or whose offer has been replaced
++                // by a newer remote FormatList so stale content and locks cannot leak.
++                let Some(pending) = self.pending_format_data_requests.pop_front() else {
++                    warn!("Received FormatDataResponse without a pending FormatDataRequest; dropping");
++                    return Ok(Vec::new());
++                };
++
++                if pending.offer_id != self.remote_offer_id {
++                    debug!(
++                        request_offer = pending.offer_id,
++                        current_offer = self.remote_offer_id,
++                        format_id = ?pending.format,
++                        is_file_list = pending.is_file_list,
++                        "Dropping late FormatDataResponse for a replaced remote clipboard offer"
++                    );
++                    return Ok(Vec::new());
++                }
++
++                if pending.is_file_list {
+                     if response.is_error() {
+                         warn!("FileGroupDescriptorW request failed");
+-                        self.backend.on_format_data_response(response);
++                        self.backend
++                            .on_format_data_response_for_request(pending.offer_id, pending.format, response);
+                         Ok(Vec::new())
+                     } else {
+                         // Parse the file list and store it in our abstract data model
+@@ -1967,24 +2030,25 @@ impl<R: Role> SvcProcessor for Cliprdr<R> {
+                                     file_count = file_list.files.len(),
+                                     "Received FileGroupDescriptorW from remote"
+                                 );
+-                                // Notify backend with file metadata and the current lock ID
+-                                // (if locking was negotiated). The lock is already held at this point.
+-                                self.backend.on_remote_file_list(&file_list.files, self.current_lock_id);
++                                // Notify backend with file metadata and the lock recorded when
++                                // the request was issued (still active on this offer).
++                                let lock_id = pending.lock_id.filter(|id| self.outgoing_locks.contains_key(id));
++                                self.backend.on_remote_file_list(&file_list.files, lock_id);
+ 
+                                 // [MS-RDPECLIP] 3.1.5.4.6 - Snapshot the list under the
+-                                // active lock, so requests that carry its clipDataId keep
++                                // request's lock, so requests that carry its clipDataId keep
+                                 // validating against it after the clipboard changes.
+                                 //
+                                 // Defense-in-depth: `locked_remote_file_lists` keys are always a
+-                                // subset of `outgoing_locks` keys (insertion requires
+-                                // `current_lock_id`, which only exists for a live outgoing lock,
+-                                // itself capped at `MAX_OUTGOING_LOCKS` by `send_lock`), so the
+-                                // cap below cannot be reached by growth today. It guards against
+-                                // that invariant drifting apart in the future. The existing-key
+-                                // check keeps a re-snapshot of the still-current lock (e.g. a
+-                                // second FileGroupDescriptorW under the same lock) from being
+-                                // skipped as if it were growth.
+-                                if let Some(clip_data_id) = self.current_lock_id {
++                                // subset of `outgoing_locks` keys (insertion requires `lock_id`
++                                // to exist in `outgoing_locks`, itself capped at
++                                // `MAX_OUTGOING_LOCKS` by `send_lock`), so the cap below cannot
++                                // be reached by growth today. It guards against that invariant
++                                // drifting apart in the future. The existing-key check keeps a
++                                // re-snapshot of the still-current lock (e.g. a second
++                                // FileGroupDescriptorW under the same lock) from being skipped
++                                // as if it were growth.
++                                if let Some(clip_data_id) = lock_id {
+                                     let already_snapshotted = self.locked_remote_file_lists.contains_key(&clip_data_id);
+                                     if !already_snapshotted
+                                         && MAX_LOCKED_FILE_LISTS <= self.locked_remote_file_lists.len()
+@@ -2009,14 +2073,16 @@ impl<R: Role> SvcProcessor for Cliprdr<R> {
+                             Err(err) => {
+                                 error!(?err, "Failed to parse FileGroupDescriptorW from FormatDataResponse");
+                                 // Notify backend of the failure so it can handle the error
+-                                self.backend.on_format_data_response(response);
++                                self.backend
++                                    .on_format_data_response_for_request(pending.offer_id, pending.format, response);
+                                 Ok(Vec::new())
+                             }
+                         }
+                     }
+                 } else {
+                     // Forward other format data responses to backend
+-                    self.backend.on_format_data_response(response);
++                    self.backend
++                        .on_format_data_response_for_request(pending.offer_id, pending.format, response);
+                     Ok(Vec::new())
+                 }
+             }
+diff --git a/crates/ironrdp-testsuite-core/src/clipboard.rs b/crates/ironrdp-testsuite-core/src/clipboard.rs
+index d7a9b1e9..2d5fca1e 100644
+--- a/crates/ironrdp-testsuite-core/src/clipboard.rs
++++ b/crates/ironrdp-testsuite-core/src/clipboard.rs
+@@ -197,15 +197,27 @@ impl AsAny for RecordingBackend {
+ #[derive(Debug, Default)]
+ pub struct FormatDataRecordingBackend {
+     pub clock_ms: Cell<u64>,
++    /// Whether to advertise `CAN_LOCK_CLIPDATA`.
++    pub locking: bool,
+     /// Payloads of successful FormatDataResponses forwarded to the backend.
+     pub data_responses: Vec<Vec<u8>>,
+     /// Error FormatDataResponses forwarded to the backend, real or synthetic.
+     pub error_responses: usize,
+     /// File lists delivered through `on_remote_file_list`.
+     pub file_lists: Vec<Vec<FileDescriptor>>,
++    /// Lock IDs paired with each entry in `file_lists`.
++    pub file_list_locks: Vec<Option<u32>>,
+ }
+ 
+ impl FormatDataRecordingBackend {
++    /// Creates a backend that also negotiates clipboard locking.
++    pub fn with_locking() -> Self {
++        Self {
++            locking: true,
++            ..Self::default()
++        }
++    }
++
+     /// Advance the mock clock by `ms` milliseconds.
+     pub fn advance_ms(&self, ms: u64) {
+         self.clock_ms.set(self.clock_ms.get() + ms);
+@@ -217,9 +229,13 @@ impl CliprdrBackend for FormatDataRecordingBackend {
+         "/tmp"
+     }
+     fn client_capabilities(&self) -> ClipboardGeneralCapabilityFlags {
+-        ClipboardGeneralCapabilityFlags::USE_LONG_FORMAT_NAMES
++        let mut flags = ClipboardGeneralCapabilityFlags::USE_LONG_FORMAT_NAMES
+             | ClipboardGeneralCapabilityFlags::STREAM_FILECLIP_ENABLED
+-            | ClipboardGeneralCapabilityFlags::FILECLIP_NO_FILE_PATHS
++            | ClipboardGeneralCapabilityFlags::FILECLIP_NO_FILE_PATHS;
++        if self.locking {
++            flags |= ClipboardGeneralCapabilityFlags::CAN_LOCK_CLIPDATA;
++        }
++        flags
+     }
+     fn on_ready(&mut self) {}
+     fn on_request_format_list(&mut self) {}
+@@ -237,8 +253,9 @@ impl CliprdrBackend for FormatDataRecordingBackend {
+     fn on_file_contents_response(&mut self, _: FileContentsResponse<'_>) {}
+     fn on_lock(&mut self, _: LockDataId) {}
+     fn on_unlock(&mut self, _: LockDataId) {}
+-    fn on_remote_file_list(&mut self, files: &[FileDescriptor], _clip_data_id: Option<u32>) {
++    fn on_remote_file_list(&mut self, files: &[FileDescriptor], clip_data_id: Option<u32>) {
+         self.file_lists.push(files.to_vec());
++        self.file_list_locks.push(clip_data_id);
+     }
+ 
+     fn now_ms(&self) -> u64 {
+diff --git a/crates/ironrdp-testsuite-core/tests/clipboard/format_data_correlation.rs b/crates/ironrdp-testsuite-core/tests/clipboard/format_data_correlation.rs
+index d0667a3d..ce155596 100644
+--- a/crates/ironrdp-testsuite-core/tests/clipboard/format_data_correlation.rs
++++ b/crates/ironrdp-testsuite-core/tests/clipboard/format_data_correlation.rs
+@@ -122,41 +122,40 @@ fn a_file_list_response_is_not_taken_for_a_later_text_request() {
+     );
+ }
+ 
+-/// The live trigger: the remote announces the same copy twice, and the second
+-/// FormatList arrives while the file list request made after the first is
+-/// still unanswered. That request is still answered, so its response is still
+-/// the file list.
++/// A second FormatList arrives while the file list request made after the first
++/// is still unanswered: the late response for the first offer is dropped, and
++/// the request made for the second offer receives its own file list.
+ #[test]
+ fn a_repeated_format_list_does_not_orphan_an_outstanding_request() {
+     let mut cliprdr = ready_client();
+     paste(&mut cliprdr, file_list_format());
+     announce(&mut cliprdr, true);
++    paste(&mut cliprdr, file_list_format());
++    respond(&mut cliprdr, named_file_list_response("first.pdf"));
+     respond(&mut cliprdr, file_list_response());
+ 
+-    assert_eq!(
+-        backend(&cliprdr).file_lists.len(),
+-        1,
+-        "the file list must be recognised"
+-    );
+-    assert!(backend(&cliprdr).data_responses.is_empty());
++    let seen = backend(&cliprdr);
++    assert_eq!(seen.file_lists.len(), 1, "only the current offer's file list should arrive");
++    assert_eq!(seen.file_lists[0][0].name, "document.pdf");
++    assert!(seen.data_responses.is_empty());
+ }
+ 
+-/// A response is classified by what was requested, not by the clipboard state
+-/// when it arrives: a FormatList that no longer offers a file list must not
+-/// turn the answer to a file list request into plain data.
++/// A response is classified by the offer and format requested: when a newer
++/// FormatList without a file list replaces the earlier offer, the late file
++/// list response is dropped rather than delivered as plain data or as a stale
++/// file list, and the newer offer's text request still receives its text.
+ #[test]
+ fn a_file_list_request_is_classified_when_it_is_sent() {
+     let mut cliprdr = ready_client();
+     paste(&mut cliprdr, file_list_format());
+     announce(&mut cliprdr, false);
++    paste(&mut cliprdr, ClipboardFormatId::CF_UNICODETEXT);
+     respond(&mut cliprdr, file_list_response());
++    respond(&mut cliprdr, text_response());
+ 
+-    assert_eq!(
+-        backend(&cliprdr).file_lists.len(),
+-        1,
+-        "the file list must be recognised"
+-    );
+-    assert!(backend(&cliprdr).data_responses.is_empty());
++    let seen = backend(&cliprdr);
++    assert!(seen.file_lists.is_empty(), "stale file list must be dropped");
++    assert_eq!(seen.data_responses, vec![text_response().data().to_vec()]);
+ }
+ 
+ /// A response is never given up on, however late it arrives: a response
+@@ -226,3 +225,157 @@ fn a_paste_past_the_cap_fails_locally_without_an_error() {
+         "the unsent file list request was not queued"
+     );
+ }
++
++fn named_file_list_response(name: &str) -> FormatDataResponse<'static> {
++    let list = PackedFileList {
++        files: vec![
++            FileDescriptor::new(name)
++                .with_attributes(ClipboardFileAttributes::ARCHIVE)
++                .with_file_size(1024),
++        ],
++    };
++    FormatDataResponse::new_file_list(&list).unwrap()
++}
++
++/// Two text offers in quick succession: the late answer to the first offer must
++/// be dropped rather than delivered as the second offer's text.
++#[test]
++fn two_text_offers_drop_late_answer_from_first_offer() {
++    let mut cliprdr = init_ready_client_with_backend(Box::new(FormatDataRecordingBackend::default()));
++    announce(&mut cliprdr, false);
++    paste(&mut cliprdr, ClipboardFormatId::CF_UNICODETEXT);
++
++    announce(&mut cliprdr, false);
++    paste(&mut cliprdr, ClipboardFormatId::CF_UNICODETEXT);
++
++    respond(&mut cliprdr, FormatDataResponse::new_unicode_string("first"));
++    respond(&mut cliprdr, FormatDataResponse::new_unicode_string("second"));
++
++    let seen = backend(&cliprdr);
++    assert_eq!(
++        seen.data_responses,
++        vec![FormatDataResponse::new_unicode_string("second").data().to_vec()],
++        "only the current offer's text should be delivered"
++    );
++}
++
++/// Two file offers in quick succession: the late file list for the first offer
++/// must be dropped and must not be attached to the second offer's lock.
++#[test]
++fn two_file_offers_drop_late_answer_and_keep_second_lock() {
++    let mut cliprdr = init_ready_client_with_backend(Box::new(FormatDataRecordingBackend::with_locking()));
++    announce(&mut cliprdr, true);
++    let first_lock = cliprdr.__test_current_lock_id();
++    assert!(first_lock.is_some());
++    paste(&mut cliprdr, file_list_format());
++
++    announce(&mut cliprdr, true);
++    let second_lock = cliprdr.__test_current_lock_id();
++    assert!(second_lock.is_some());
++    assert_ne!(first_lock, second_lock);
++    paste(&mut cliprdr, file_list_format());
++
++    respond(&mut cliprdr, named_file_list_response("first.txt"));
++    respond(&mut cliprdr, named_file_list_response("second.txt"));
++
++    let seen = backend(&cliprdr);
++    assert_eq!(seen.file_lists.len(), 1, "only the second offer's file list should arrive");
++    assert_eq!(seen.file_lists[0][0].name, "second.txt");
++    assert_eq!(seen.file_list_locks, vec![second_lock]);
++}
++
++/// A file offer replaced by a text offer: a late file list (or late failure)
++/// for the first offer must be dropped without affecting the text offer.
++#[test]
++fn file_offer_then_text_offer_drops_late_file_list() {
++    let mut cliprdr = init_ready_client_with_backend(Box::new(FormatDataRecordingBackend::with_locking()));
++    announce(&mut cliprdr, true);
++    paste(&mut cliprdr, file_list_format());
++
++    announce(&mut cliprdr, false);
++    paste(&mut cliprdr, ClipboardFormatId::CF_UNICODETEXT);
++
++    respond(&mut cliprdr, named_file_list_response("stale.txt"));
++    respond(&mut cliprdr, FormatDataResponse::new_unicode_string("fresh text"));
++
++    let seen = backend(&cliprdr);
++    assert!(seen.file_lists.is_empty(), "stale file list must be dropped");
++    assert_eq!(seen.error_responses, 0);
++    assert_eq!(
++        seen.data_responses,
++        vec![FormatDataResponse::new_unicode_string("fresh text").data().to_vec()]
++    );
++
++    // Same when the replaced file offer's late answer is an error response.
++    let mut cliprdr = init_ready_client_with_backend(Box::new(FormatDataRecordingBackend::with_locking()));
++    announce(&mut cliprdr, true);
++    paste(&mut cliprdr, file_list_format());
++
++    announce(&mut cliprdr, false);
++    paste(&mut cliprdr, ClipboardFormatId::CF_UNICODETEXT);
++
++    respond(&mut cliprdr, FormatDataResponse::new_error());
++    respond(&mut cliprdr, FormatDataResponse::new_unicode_string("fresh text"));
++
++    let seen = backend(&cliprdr);
++    assert!(seen.file_lists.is_empty());
++    assert_eq!(seen.error_responses, 0, "stale file-list error must be dropped");
++    assert_eq!(
++        seen.data_responses,
++        vec![FormatDataResponse::new_unicode_string("fresh text").data().to_vec()]
++    );
++}
++
++/// A text offer replaced by a file offer: the late text response must be
++/// dropped, and the file offer must arrive with its own lock.
++#[test]
++fn text_offer_then_file_offer_drops_late_text() {
++    let mut cliprdr = init_ready_client_with_backend(Box::new(FormatDataRecordingBackend::with_locking()));
++    announce(&mut cliprdr, false);
++    paste(&mut cliprdr, ClipboardFormatId::CF_UNICODETEXT);
++
++    announce(&mut cliprdr, true);
++    let file_lock = cliprdr.__test_current_lock_id();
++    assert!(file_lock.is_some());
++    paste(&mut cliprdr, file_list_format());
++
++    respond(&mut cliprdr, FormatDataResponse::new_unicode_string("stale text"));
++    respond(&mut cliprdr, named_file_list_response("fresh.txt"));
++
++    let seen = backend(&cliprdr);
++    assert!(seen.data_responses.is_empty(), "stale text must be dropped");
++    assert_eq!(seen.file_lists.len(), 1);
++    assert_eq!(seen.file_lists[0][0].name, "fresh.txt");
++    assert_eq!(seen.file_list_locks, vec![file_lock]);
++}
++
++/// A paste request queued for an older offer before a newer FormatList arrived
++/// is skipped without putting a stale FormatDataRequest on the wire.
++#[test]
++fn initiate_paste_for_replaced_offer_sends_nothing() {
++    let mut cliprdr = init_ready_client_with_backend(Box::new(FormatDataRecordingBackend::default()));
++    announce(&mut cliprdr, false);
++    let first_offer = cliprdr.remote_offer_id();
++
++    announce(&mut cliprdr, false);
++    let second_offer = cliprdr.remote_offer_id();
++    assert_ne!(first_offer, second_offer);
++
++    let skipped: Vec<_> = cliprdr
++        .initiate_paste_for_offer(ClipboardFormatId::CF_UNICODETEXT, first_offer)
++        .unwrap()
++        .into();
++    assert!(skipped.is_empty(), "stale offer request must not go on the wire");
++
++    let sent: Vec<_> = cliprdr
++        .initiate_paste_for_offer(ClipboardFormatId::CF_UNICODETEXT, second_offer)
++        .unwrap()
++        .into();
++    assert_eq!(sent.len(), 1);
++
++    respond(&mut cliprdr, FormatDataResponse::new_unicode_string("current"));
++    assert_eq!(
++        backend(&cliprdr).data_responses,
++        vec![FormatDataResponse::new_unicode_string("current").data().to_vec()]
++    );
++}
+diff --git a/crates/ironrdp-web/src/clipboard.rs b/crates/ironrdp-web/src/clipboard.rs
+index f9e96e1f..51f54541 100644
+--- a/crates/ironrdp-web/src/clipboard.rs
++++ b/crates/ironrdp-web/src/clipboard.rs
+@@ -11,7 +11,7 @@
+ //! requested: when pasting into notepad, which does not support "text/html", "text/plain"
+ //! will be requested, and when pasting into WordPad, "text/html" will be requested.
+ 
+-use std::collections::HashMap;
++use std::collections::{HashMap, VecDeque};
+ 
+ use futures_channel::mpsc;
+ use iron_remote_desktop::ClipboardData as _;
+@@ -102,8 +102,19 @@ pub(crate) enum WasmClipboardBackendMessage {
+     LocalClipboardChanged(ClipboardData),
+     RemoteDataRequest(ClipboardFormatId),
+ 
+-    RemoteClipboardChanged(Vec<ClipboardFormat>),
+-    RemoteDataResponse(FormatDataResponse<'static>),
++    RemoteClipboardChanged {
++        offer_id: u64,
++        formats: Vec<ClipboardFormat>,
++    },
++    RemoteDataResponse {
++        offer_id: Option<u64>,
++        format: Option<ClipboardFormatId>,
++        response: FormatDataResponse<'static>,
++    },
++    InitiatePaste {
++        offer_id: u64,
++        format: ClipboardFormatId,
++    },
+ 
+     ForceClipboardUpdate,
+ 
+@@ -214,17 +225,26 @@ pub(crate) enum WasmClipboardBackendMessage {
+     },
+ }
+ 
++#[derive(Debug, Clone)]
++struct PendingRemoteFormatRequest {
++    offer_id: u64,
++    format: ClipboardFormatId,
++    format_name: Option<String>,
++}
++
+ /// Clipboard backend implementation for web. This object should be created once per session and
+ /// kept alive until session is terminated.
+ pub(crate) struct WasmClipboard {
+     local_clipboard: Option<ClipboardData>,
+     remote_clipboard: ClipboardData,
+ 
++    current_remote_offer_id: u64,
+     remote_mapping: HashMap<ClipboardFormatId, String>,
+     remote_formats_to_read: Vec<ClipboardFormatId>,
++    pending_remote_requests: VecDeque<PendingRemoteFormatRequest>,
+ 
+     /// Deferred file list paste: when the remote FormatList includes FileGroupDescriptorW,
+-    /// we store its format ID here and trigger `SendInitiatePaste` only after all text/image
++    /// we store its format ID here and trigger `InitiatePaste` only after all text/image
+     /// formats have been fetched (or immediately if no text/image formats are present).
+     /// This sequences the file list request after other format requests so that the cliprdr
+     /// layer can correctly correlate each FormatDataResponse with its FormatDataRequest.
+@@ -256,8 +276,10 @@ impl WasmClipboard {
+             proxy: message_proxy,
+             js_callbacks,
+ 
++            current_remote_offer_id: 0,
+             remote_mapping: HashMap::new(),
+             remote_formats_to_read: Vec::new(),
++            pending_remote_requests: VecDeque::new(),
+             pending_file_list_paste: None,
+         }
+     }
+@@ -387,16 +409,10 @@ impl WasmClipboard {
+         self.remote_mapping.clear();
+         self.pending_file_list_paste = None;
+ 
+-        // We accumulate the formats to fetch in the `remote_formats_to_read` attribute.
+-        // Later, we loop over and fetch all of these (see `process_remote_data_response`).
+-        //
+-        // SAFETY (stale response concern): clearing both `remote_mapping` and
+-        // `remote_formats_to_read` here is safe because the WASM runtime is
+-        // single-threaded. Any in-flight `FormatDataResponse` for the previous
+-        // format list will be processed after this function returns. At that
+-        // point `remote_formats_to_read` is either empty (response dropped by
+-        // the guard in `process_remote_data_response`) or repopulated with the
+-        // new format list, so stale data cannot be misattributed to a new format.
++        // We accumulate the formats not yet requested for this offer in `remote_formats_to_read`.
++        // Requests already sent remain in `pending_remote_requests` tagged with their offer_id,
++        // format ID, and format name so late responses for replaced offers are dropped in order
++        // instead of being paired with a newer offer's formats.
+         self.remote_formats_to_read.clear();
+ 
+         // We don't fetch every format. There are two reasons for that:
+@@ -482,16 +498,101 @@ impl WasmClipboard {
+         Ok(self.remote_formats_to_read.last().copied())
+     }
+ 
+-    fn process_remote_data_response(&mut self, response: FormatDataResponse<'_>) -> anyhow::Result<()> {
+-        let pending_format = match self.remote_formats_to_read.pop() {
+-            Some(format) => format,
++    fn request_next_remote_format(&mut self) {
++        if let Some(format) = self.remote_formats_to_read.pop() {
++            let offer_id = self.current_remote_offer_id;
++            let format_name = self.remote_mapping.get(&format).cloned();
++            self.pending_remote_requests.push_back(PendingRemoteFormatRequest {
++                offer_id,
++                format,
++                format_name,
++            });
++            self.proxy
++                .send_backend_message(WasmClipboardBackendMessage::InitiatePaste { offer_id, format });
++        }
++    }
++
++    fn start_remote_clipboard_offer(
++        &mut self,
++        offer_id: u64,
++        formats: Vec<ClipboardFormat>,
++    ) -> anyhow::Result<bool> {
++        self.current_remote_offer_id = offer_id;
++        match self.process_remote_clipboard_changed(formats)? {
++            Some(_) => {
++                // We start querying text/image formats right away. This is due to
++                // absence of delay-rendering in web client.
++                // If a file list format is also pending, it will be triggered after
++                // all text/image formats are fetched (see process_remote_data_response_inner).
++                self.request_next_remote_format();
++                Ok(false)
++            }
+             None => {
+-                warn!("Remote returned format data, but no formats were requested");
+-                return Ok(());
++                // No text/image formats to query. If a file list format was detected,
++                // trigger it immediately since there's no text/image fetch chain to
++                // wait for.
++                if let Some(file_format) = self.pending_file_list_paste.take() {
++                    self.proxy.send_backend_message(WasmClipboardBackendMessage::InitiatePaste {
++                        offer_id: self.current_remote_offer_id,
++                        format: file_format,
++                    });
++                }
++                Ok(true)
++            }
++        }
++    }
++
++    fn process_remote_data_response_inner(
++        &mut self,
++        offer_id: Option<u64>,
++        format: Option<ClipboardFormatId>,
++        response: FormatDataResponse<'_>,
++    ) -> anyhow::Result<Option<ClipboardData>> {
++        let pending = match offer_id {
++            Some(response_offer_id) => {
++                if response_offer_id != self.current_remote_offer_id {
++                    trace!(
++                        response_offer_id,
++                        current_offer_id = self.current_remote_offer_id,
++                        "Dropping remote format data response for replaced offer"
++                    );
++                    return Ok(None);
++                }
++                while self
++                    .pending_remote_requests
++                    .front()
++                    .is_some_and(|req| req.offer_id != self.current_remote_offer_id)
++                {
++                    self.pending_remote_requests.pop_front();
++                }
++                match self.pending_remote_requests.front() {
++                    Some(front) if format.is_none_or(|expected| front.format == expected) => {
++                        self.pending_remote_requests.pop_front().expect("checked front")
++                    }
++                    _ => {
++                        warn!(?format, "Remote returned format data for an unexpected or non-text request");
++                        return Ok(None);
++                    }
++                }
++            }
++            None => {
++                let Some(pending) = self.pending_remote_requests.pop_front() else {
++                    warn!("Remote returned format data, but no formats were requested");
++                    return Ok(None);
++                };
++                if pending.offer_id != self.current_remote_offer_id {
++                    trace!(
++                        request_offer_id = pending.offer_id,
++                        current_offer_id = self.current_remote_offer_id,
++                        "Dropping late remote format data response for replaced offer"
++                    );
++                    return Ok(None);
++                }
++                pending
+             }
+         };
+ 
+-        let item = match pending_format {
++        let item = match pending.format {
+             // Format is not available anymore; the rest of the list is still fetched.
+             _ if response.is_error() => None,
+             ClipboardFormatId::CF_UNICODETEXT => match response.to_unicode_string() {
+@@ -515,62 +616,69 @@ impl WasmClipboard {
+                     None
+                 }
+             },
+-            registered => {
+-                let format_name = self.remote_mapping.get(&registered).map(|s| s.as_str());
+-
+-                match format_name {
+-                    Some(FORMAT_WIN_HTML_NAME) => match cf_html_to_plain_html(response.data()) {
+-                        Ok(text) => Some(ClipboardItem::new_text(MIME_HTML, text.to_owned())),
+-                        Err(err) => {
+-                            warn!(error = %err, "CF_HTML decode error");
+-                            None
+-                        }
+-                    },
+-                    Some(FORMAT_MIME_HTML_NAME) => match response.to_string() {
+-                        Ok(text) => Some(ClipboardItem::new_text(MIME_HTML, text)),
+-                        Err(err) => {
+-                            warn!(error = %err, "text/html decode error");
+-                            None
+-                        }
+-                    },
+-                    Some(FORMAT_MIME_PNG_NAME) | Some(FORMAT_PNG_NAME) => {
+-                        Some(ClipboardItem::new_binary(MIME_PNG, response.data().to_owned()))
++            _registered => match pending.format_name.as_deref() {
++                Some(FORMAT_WIN_HTML_NAME) => match cf_html_to_plain_html(response.data()) {
++                    Ok(text) => Some(ClipboardItem::new_text(MIME_HTML, text.to_owned())),
++                    Err(err) => {
++                        warn!(error = %err, "CF_HTML decode error");
++                        None
+                     }
+-                    _ => {
+-                        // Not supported format
++                },
++                Some(FORMAT_MIME_HTML_NAME) => match response.to_string() {
++                    Ok(text) => Some(ClipboardItem::new_text(MIME_HTML, text)),
++                    Err(err) => {
++                        warn!(error = %err, "text/html decode error");
+                         None
+                     }
++                },
++                Some(FORMAT_MIME_PNG_NAME) | Some(FORMAT_PNG_NAME) => {
++                    Some(ClipboardItem::new_binary(MIME_PNG, response.data().to_owned()))
+                 }
+-            }
++                _ => {
++                    // Not supported format
++                    None
++                }
++            },
+         };
+ 
+         if let Some(item) = item {
+             self.remote_clipboard.add(item);
+         }
+ 
+-        if let Some(format) = self.remote_formats_to_read.last() {
++        if !self.remote_formats_to_read.is_empty() {
+             // Request next format.
+-            self.proxy
+-                .send_cliprdr_message(ClipboardMessage::SendInitiatePaste(*format));
++            self.request_next_remote_format();
++            Ok(None)
+         } else {
+-            // All text/image formats were read, send clipboard data to JS.
++            // All text/image formats were read; publish clipboard data to JS.
+             let clipboard_data = core::mem::take(&mut self.remote_clipboard);
+ 
+-            if !clipboard_data.is_empty() {
+-                if let Err(e) = self.js_callbacks.on_remote_clipboard_changed.call1(
+-                    &JsValue::NULL,
+-                    &JsValue::from(crate::wasm_bridge::ClipboardData::from(clipboard_data)),
+-                ) {
+-                    error!(error = ?e, "Failed to call remote clipboard changed callback");
+-                }
+-            }
+-
+             // Now trigger the deferred file list fetch if the FormatList included
+             // FileGroupDescriptorW. The cliprdr layer handles parsing the file
+             // descriptors and calling `on_remote_file_list()` automatically.
+             if let Some(file_format) = self.pending_file_list_paste.take() {
+-                self.proxy
+-                    .send_cliprdr_message(ClipboardMessage::SendInitiatePaste(file_format));
++                self.proxy.send_backend_message(WasmClipboardBackendMessage::InitiatePaste {
++                    offer_id: self.current_remote_offer_id,
++                    format: file_format,
++                });
++            }
++
++            Ok((!clipboard_data.is_empty()).then_some(clipboard_data))
++        }
++    }
++
++    fn process_remote_data_response(
++        &mut self,
++        offer_id: Option<u64>,
++        format: Option<ClipboardFormatId>,
++        response: FormatDataResponse<'_>,
++    ) -> anyhow::Result<()> {
++        if let Some(clipboard_data) = self.process_remote_data_response_inner(offer_id, format, response)? {
++            if let Err(e) = self.js_callbacks.on_remote_clipboard_changed.call1(
++                &JsValue::NULL,
++                &JsValue::from(crate::wasm_bridge::ClipboardData::from(clipboard_data)),
++            ) {
++                error!(error = ?e, "Failed to call remote clipboard changed callback");
+             }
+         }
+ 
+@@ -604,17 +712,9 @@ impl WasmClipboard {
+                 self.proxy
+                     .send_cliprdr_message(ClipboardMessage::SendFormatData(message));
+             }
+-            WasmClipboardBackendMessage::RemoteClipboardChanged(formats) => {
+-                match self.process_remote_clipboard_changed(formats) {
+-                    Ok(Some(format)) => {
+-                        // We start querying text/image formats right away. This is due to
+-                        // absence of delay-rendering in web client.
+-                        // If a file list format is also pending, it will be triggered after
+-                        // all text/image formats are fetched (see process_remote_data_response).
+-                        self.proxy
+-                            .send_cliprdr_message(ClipboardMessage::SendInitiatePaste(format));
+-                    }
+-                    Ok(None) => {
++            WasmClipboardBackendMessage::RemoteClipboardChanged { offer_id, formats } => {
++                match self.start_remote_clipboard_offer(offer_id, formats) {
++                    Ok(true) => {
+                         // Invalidate any pending browser copy when the new offer has no text or images.
+                         if let Err(e) = self.js_callbacks.on_remote_clipboard_changed.call1(
+                             &JsValue::NULL,
+@@ -622,21 +722,19 @@ impl WasmClipboard {
+                         ) {
+                             error!(error = ?e, "Failed to notify the browser of a non-text clipboard offer");
+                         }
+-                        // No text/image formats to query. If a file list format was detected,
+-                        // trigger it immediately since there's no text/image fetch chain to
+-                        // wait for.
+-                        if let Some(file_format) = self.pending_file_list_paste.take() {
+-                            self.proxy
+-                                .send_cliprdr_message(ClipboardMessage::SendInitiatePaste(file_format));
+-                        }
+                     }
++                    Ok(false) => {}
+                     Err(e) => {
+                         error!(error = format!("{e:#}"), "Failed to process remote clipboard change");
+                     }
+                 }
+             }
+-            WasmClipboardBackendMessage::RemoteDataResponse(formats) => {
+-                match self.process_remote_data_response(formats) {
++            WasmClipboardBackendMessage::RemoteDataResponse {
++                offer_id,
++                format,
++                response,
++            } => {
++                match self.process_remote_data_response(offer_id, format, response) {
+                     Ok(()) => {}
+                     Err(e) => {
+                         error!(error = format!("{e:#}"), "Failed to process remote data response");
+@@ -857,7 +955,8 @@ impl WasmClipboard {
+                 }
+             }
+             // The following variants are handled directly in the event loop and should never reach here
+-            WasmClipboardBackendMessage::FileContentsRequestSend { .. }
++            WasmClipboardBackendMessage::InitiatePaste { .. }
++            | WasmClipboardBackendMessage::FileContentsRequestSend { .. }
+             | WasmClipboardBackendMessage::FileContentsResponseSend { .. }
+             | WasmClipboardBackendMessage::InitiateFileCopy { .. } => {
+                 error!("Outbound file transfer message should not reach WasmClipboard::process_event");
+@@ -921,9 +1020,14 @@ impl CliprdrBackend for WasmClipboardBackend {
+     }
+ 
+     fn on_remote_copy(&mut self, available_formats: &[ClipboardFormat]) {
+-        self.send_event(WasmClipboardBackendMessage::RemoteClipboardChanged(
+-            available_formats.to_vec(),
+-        ));
++        self.on_remote_copy_with_offer(0, available_formats);
++    }
++
++    fn on_remote_copy_with_offer(&mut self, offer_id: u64, available_formats: &[ClipboardFormat]) {
++        self.send_event(WasmClipboardBackendMessage::RemoteClipboardChanged {
++            offer_id,
++            formats: available_formats.to_vec(),
++        });
+     }
+ 
+     fn on_format_data_request(&mut self, request: FormatDataRequest) {
+@@ -931,7 +1035,24 @@ impl CliprdrBackend for WasmClipboardBackend {
+     }
+ 
+     fn on_format_data_response(&mut self, response: FormatDataResponse<'_>) {
+-        self.send_event(WasmClipboardBackendMessage::RemoteDataResponse(response.into_owned()));
++        self.send_event(WasmClipboardBackendMessage::RemoteDataResponse {
++            offer_id: None,
++            format: None,
++            response: response.into_owned(),
++        });
++    }
++
++    fn on_format_data_response_for_request(
++        &mut self,
++        offer_id: u64,
++        format: ClipboardFormatId,
++        response: FormatDataResponse<'_>,
++    ) {
++        self.send_event(WasmClipboardBackendMessage::RemoteDataResponse {
++            offer_id: Some(offer_id),
++            format: Some(format),
++            response: response.into_owned(),
++        });
+     }
+ 
+     fn on_file_contents_request(&mut self, request: FileContentsRequest) {
+@@ -1700,14 +1821,15 @@ mod tests {
+ 
+         let formats = vec![file_list_format(0xC080)];
+         clipboard
+-            .process_event(WasmClipboardBackendMessage::RemoteClipboardChanged(formats))
++            .process_event(WasmClipboardBackendMessage::RemoteClipboardChanged { offer_id: 1, formats })
+             .unwrap();
+ 
+         match rx.try_recv() {
+-            Ok(RdpInputEvent::Cliprdr(ClipboardMessage::SendInitiatePaste(format))) => {
++            Ok(RdpInputEvent::ClipboardBackend(WasmClipboardBackendMessage::InitiatePaste { offer_id, format })) => {
++                assert_eq!(offer_id, 1);
+                 assert_eq!(format, ClipboardFormatId::new(0xC080));
+             }
+-            other => panic!("Expected SendInitiatePaste for file format, got: {other:?}"),
++            other => panic!("Expected InitiatePaste for file format, got: {other:?}"),
+         }
+     }
+ 
+@@ -1716,9 +1838,9 @@ mod tests {
+         // When FormatList has text + files, the file format paste should be deferred
+         // until all text formats are fetched. Simulate the full chain:
+         // 1. RemoteClipboardChanged with text + file
+-        // 2. First SendInitiatePaste for text
++        // 2. First InitiatePaste for text
+         // 3. RemoteDataResponse for text
+-        // 4. After text is done, SendInitiatePaste for file format should be sent
++        // 4. After text is done, InitiatePaste for file format should be sent
+         let (proxy, mut rx) = create_test_proxy();
+         let callbacks = create_test_callbacks();
+         let mut clipboard = WasmClipboard::new(proxy, callbacks);
+@@ -1729,34 +1851,40 @@ mod tests {
+             file_list_format(0xC080),
+         ];
+         clipboard
+-            .process_event(WasmClipboardBackendMessage::RemoteClipboardChanged(formats))
++            .process_event(WasmClipboardBackendMessage::RemoteClipboardChanged { offer_id: 1, formats })
+             .unwrap();
+ 
+-        // Step 2: Should get SendInitiatePaste for text first
++        // Step 2: Should get InitiatePaste for text first
+         match rx.try_recv() {
+-            Ok(RdpInputEvent::Cliprdr(ClipboardMessage::SendInitiatePaste(format))) => {
++            Ok(RdpInputEvent::ClipboardBackend(WasmClipboardBackendMessage::InitiatePaste { offer_id, format })) => {
++                assert_eq!(offer_id, 1);
+                 assert_eq!(format, ClipboardFormatId::CF_UNICODETEXT);
+             }
+-            other => panic!("Expected SendInitiatePaste for CF_UNICODETEXT, got: {other:?}"),
++            other => panic!("Expected InitiatePaste for CF_UNICODETEXT, got: {other:?}"),
+         }
+ 
+         // Step 3: Simulate FormatDataResponse for text (null-terminated UTF-16LE "hi")
+         let text_data: Vec<u8> = vec![0x68, 0x00, 0x69, 0x00, 0x00, 0x00]; // "hi\0" in UTF-16LE
+         let response = FormatDataResponse::new_data(text_data);
+         clipboard
+-            .process_event(WasmClipboardBackendMessage::RemoteDataResponse(response.into_owned()))
++            .process_event(WasmClipboardBackendMessage::RemoteDataResponse {
++                offer_id: Some(1),
++                format: Some(ClipboardFormatId::CF_UNICODETEXT),
++                response: response.into_owned(),
++            })
+             .unwrap();
+ 
+-        // Step 4: After text is done, should get SendInitiatePaste for file format
++        // Step 4: After text is done, should get InitiatePaste for file format
+         match rx.try_recv() {
+-            Ok(RdpInputEvent::Cliprdr(ClipboardMessage::SendInitiatePaste(format))) => {
++            Ok(RdpInputEvent::ClipboardBackend(WasmClipboardBackendMessage::InitiatePaste { offer_id, format })) => {
++                assert_eq!(offer_id, 1);
+                 assert_eq!(
+                     format,
+                     ClipboardFormatId::new(0xC080),
+                     "Deferred file list paste should fire after text formats are done"
+                 );
+             }
+-            other => panic!("Expected deferred SendInitiatePaste for file format, got: {other:?}"),
++            other => panic!("Expected deferred InitiatePaste for file format, got: {other:?}"),
+         }
+     }
+ 
+@@ -1770,17 +1898,22 @@ mod tests {
+             ClipboardFormat::new(ClipboardFormatId::CF_DIB),
+         ];
+         clipboard
+-            .process_event(WasmClipboardBackendMessage::RemoteClipboardChanged(formats))
++            .process_event(WasmClipboardBackendMessage::RemoteClipboardChanged { offer_id: 1, formats })
+             .unwrap();
+         let first = match rx.try_recv() {
+-            Ok(RdpInputEvent::Cliprdr(ClipboardMessage::SendInitiatePaste(format))) => format,
+-            other => panic!("Expected SendInitiatePaste, got: {other:?}"),
++            Ok(RdpInputEvent::ClipboardBackend(WasmClipboardBackendMessage::InitiatePaste { offer_id, format })) => {
++                assert_eq!(offer_id, 1);
++                format
++            }
++            other => panic!("Expected InitiatePaste, got: {other:?}"),
+         };
+ 
+         clipboard
+-            .process_event(WasmClipboardBackendMessage::RemoteDataResponse(
+-                FormatDataResponse::new_error(),
+-            ))
++            .process_event(WasmClipboardBackendMessage::RemoteDataResponse {
++                offer_id: Some(1),
++                format: Some(first),
++                response: FormatDataResponse::new_error(),
++            })
+             .unwrap();
+         let other = if first == ClipboardFormatId::CF_UNICODETEXT {
+             ClipboardFormatId::CF_DIB
+@@ -1788,8 +1921,11 @@ mod tests {
+             ClipboardFormatId::CF_UNICODETEXT
+         };
+         match rx.try_recv() {
+-            Ok(RdpInputEvent::Cliprdr(ClipboardMessage::SendInitiatePaste(format))) => assert_eq!(format, other),
+-            other => panic!("Expected SendInitiatePaste for the remaining format, got: {other:?}"),
++            Ok(RdpInputEvent::ClipboardBackend(WasmClipboardBackendMessage::InitiatePaste { offer_id, format })) => {
++                assert_eq!(offer_id, 1);
++                assert_eq!(format, other);
++            }
++            other => panic!("Expected InitiatePaste for the remaining format, got: {other:?}"),
+         }
+     }
+ 
+@@ -1975,4 +2111,132 @@ mod tests {
+ 
+         assert_eq!(clipboard.remote_formats_to_read, [ClipboardFormatId::CF_UNICODETEXT]);
+     }
++
++    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
++    #[cfg_attr(not(target_arch = "wasm32"), test)]
++    fn late_response_from_replaced_text_offer_is_dropped() {
++        let (mut clipboard, mut rx) = inert_clipboard();
++        let text = || vec![ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)];
++
++        assert!(!clipboard.start_remote_clipboard_offer(1, text()).unwrap());
++        assert!(!clipboard.start_remote_clipboard_offer(2, text()).unwrap());
++        // Two InitiatePaste requests were issued in order for offers 1 and 2.
++        for expected_offer in [1u64, 2u64] {
++            match rx.try_recv() {
++                Ok(RdpInputEvent::ClipboardBackend(WasmClipboardBackendMessage::InitiatePaste { offer_id, format })) => {
++                    assert_eq!(offer_id, expected_offer);
++                    assert_eq!(format, ClipboardFormatId::CF_UNICODETEXT);
++                }
++                other => panic!("Expected InitiatePaste for offer {expected_offer}, got: {other:?}"),
++            }
++        }
++
++        // Late answer to offer 1 (untagged path) is dropped without publishing or emptying offer 2's queue.
++        let first = clipboard
++            .process_remote_data_response_inner(
++                None,
++                None,
++                FormatDataResponse::new_unicode_string("first").into_owned(),
++            )
++            .unwrap();
++        assert!(first.is_none(), "late response for offer 1 must be dropped");
++
++        // Answer to offer 2 is decoded and published as offer 2's text.
++        let second = clipboard
++            .process_remote_data_response_inner(
++                None,
++                None,
++                FormatDataResponse::new_unicode_string("second").into_owned(),
++            )
++            .unwrap()
++            .expect("offer 2 should publish its text");
++        assert_eq!(second.items().len(), 1);
++        match &second.items()[0].value {
++            ClipboardItemValue::Text(s) => assert_eq!(s, "second"),
++            other => panic!("Expected text item, got: {other:?}"),
++        }
++    }
++
++    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
++    #[cfg_attr(not(target_arch = "wasm32"), test)]
++    fn late_response_from_replaced_offer_with_different_formats_and_files_is_dropped() {
++        // Text offer 1 replaced by file-only offer 2: late text answer must not publish text,
++        // and file-only offer 2 requests its file list tagged with offer 2.
++        let (mut clipboard, mut rx) = inert_clipboard();
++        assert!(
++            !clipboard
++                .start_remote_clipboard_offer(1, vec![ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)])
++                .unwrap()
++        );
++        assert!(
++            clipboard
++                .start_remote_clipboard_offer(2, vec![file_list_format(0xC080)])
++                .unwrap()
++        );
++        let _ = rx.try_recv(); // offer 1 text request
++        match rx.try_recv() {
++            Ok(RdpInputEvent::ClipboardBackend(WasmClipboardBackendMessage::InitiatePaste { offer_id, format })) => {
++                assert_eq!(offer_id, 2);
++                assert_eq!(format, ClipboardFormatId::new(0xC080));
++            }
++            other => panic!("Expected InitiatePaste for offer 2 files, got: {other:?}"),
++        }
++        let stale = clipboard
++            .process_remote_data_response_inner(
++                None,
++                None,
++                FormatDataResponse::new_unicode_string("stale text").into_owned(),
++            )
++            .unwrap();
++        assert!(stale.is_none());
++
++        // File offer 3 replaced by text offer 4 (with Cliprdr already having dropped offer 3's answer):
++        // offer 4's tagged text response drains stale entries and publishes offer 4's text.
++        assert!(
++            clipboard
++                .start_remote_clipboard_offer(3, vec![file_list_format(0xC080)])
++                .unwrap()
++        );
++        assert!(
++            !clipboard
++                .start_remote_clipboard_offer(4, vec![named_format(0xC010, "text/html")])
++                .unwrap()
++        );
++        let published = clipboard
++            .process_remote_data_response_inner(
++                Some(4),
++                Some(ClipboardFormatId::new(0xC010)),
++                FormatDataResponse::new_string("<p>fresh</p>").into_owned(),
++            )
++            .unwrap()
++            .expect("offer 4 html should publish");
++        assert_eq!(published.items().len(), 1);
++        match &published.items()[0].value {
++            ClipboardItemValue::Text(s) => assert_eq!(s, "<p>fresh</p>"),
++            other => panic!("Expected html text item, got: {other:?}"),
++        }
++
++        // Two file offers 5 and 6: each requests its file list tagged with its own offer id.
++        let _ = rx.try_recv();
++        let _ = rx.try_recv();
++        assert!(
++            clipboard
++                .start_remote_clipboard_offer(5, vec![file_list_format(0xC080)])
++                .unwrap()
++        );
++        assert!(
++            clipboard
++                .start_remote_clipboard_offer(6, vec![file_list_format(0xC081)])
++                .unwrap()
++        );
++        for (expected_offer, expected_id) in [(5u64, 0xC080u32), (6u64, 0xC081u32)] {
++            match rx.try_recv() {
++                Ok(RdpInputEvent::ClipboardBackend(WasmClipboardBackendMessage::InitiatePaste { offer_id, format })) => {
++                    assert_eq!(offer_id, expected_offer);
++                    assert_eq!(format, ClipboardFormatId::new(expected_id));
++                }
++                other => panic!("Expected InitiatePaste for file offer {expected_offer}, got: {other:?}"),
++            }
++        }
++    }
+ }
+diff --git a/crates/ironrdp-web/src/session.rs b/crates/ironrdp-web/src/session.rs
+index 60558bf0..dc64a968 100644
+--- a/crates/ironrdp-web/src/session.rs
++++ b/crates/ironrdp-web/src/session.rs
+@@ -1357,6 +1357,22 @@ impl iron_remote_desktop::Session for Session {
+ 
+                             // Handle messages that need direct cliprdr access
+                             match event {
++                                WasmClipboardBackendMessage::InitiatePaste { offer_id, format } => {
++                                    if let Some(cliprdr) = active_stage.get_svc_processor_mut::<CliprdrClient>() {
++                                        let svc_messages = cliprdr
++                                            .initiate_paste_for_offer(format, offer_id)
++                                            .context("cliprdr initiate paste")?;
++                                        let frame = active_stage.process_svc_processor_messages(svc_messages)?;
++                                        if frame.is_empty() {
++                                            Vec::new()
++                                        } else {
++                                            vec![ActiveStageOutput::ResponseFrame(frame)]
++                                        }
++                                    } else {
++                                        warn!("Initiate paste received, but Cliprdr is not available");
++                                        Vec::new()
++                                    }
++                                }
+                                 WasmClipboardBackendMessage::FileContentsRequestSend { stream_id, index, flags, position, size, clip_data_id } => {
+                                     if let Some(cliprdr) = active_stage.get_svc_processor_mut::<CliprdrClient>() {
+                                         let request = FileContentsRequest {
