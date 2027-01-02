@@ -31,9 +31,14 @@ const electron = {
 
 // Tabby and Angular, as far as loading the service needs them; and Electron.
 const decorator = () => () => undefined
+const tabbyCore = new Map<PropertyKey, unknown>()
 const stubs: Record<string, unknown> = {
     '@angular/core': { Injectable: decorator, Component: decorator, NgZone: class { }, ViewEncapsulation: {} },
-    'tabby-core': new Proxy({}, { get: (_, key) => key === '__esModule' ? undefined : class { } }),
+    'tabby-core': new Proxy({}, { get: (_, key) => {
+        if (key === '__esModule') return undefined
+        if (!tabbyCore.has(key)) tabbyCore.set(key, class { })
+        return tabbyCore.get(key)
+    } }),
     'tabby-settings': new Proxy({}, { get: (_, key) => key === '__esModule' ? undefined : class { } }),
     'tabby-terminal': new Proxy({}, { get: (_, key) => key === '__esModule' ? undefined : class { } }),
     electron,
@@ -587,7 +592,7 @@ test('paste to all desktops leaves out a desktop this computer\'s clipboard does
         visible: true,
         ui: { sendClipboardData: async () => { sent.push('clipboard') }, ctrlV: () => sent.push('Ctrl+V') },
         // Shown over the desktop, which is in view.
-        files: { pasteClipboardFiles: () => { sent.push('files'); return false }, clipboardAnswered: async () => true, toast: (m: string) => notified.push(m) },
+        files: { pasteClipboardFiles: () => { sent.push('files'); return 'none' }, clipboardAnswered: async () => true, toast: (m: string) => notified.push(m) },
     }
     const pane = {}
     svc.sessions.set(pane, session)
@@ -653,7 +658,7 @@ test('paste to all desktops: Ctrl+V goes only where a paste from here is still t
             sent,
             ui: { sendClipboardData: async () => { sent.push('clipboard') }, ctrlV: () => sent.push('Ctrl+V') },
             files: {
-                pasteClipboardFiles: () => false,
+                pasteClipboardFiles: () => 'none',
                 clipboardAnswered: () => new Promise<boolean>(resolve => answers.push(() => resolve(true))),
             },
         }
@@ -693,7 +698,7 @@ test('paste to all desktops: no Ctrl+V for a desktop whose tab the user has left
         ...desktop('both'),
         visible: true,
         ui: { sendClipboardData: async () => { sent.push('clipboard') }, ctrlV: () => sent.push('Ctrl+V') },
-        files: { pasteClipboardFiles: () => false, clipboardAnswered: () => new Promise<boolean>(resolve => answers.push(() => resolve(true))) },
+        files: { pasteClipboardFiles: () => 'none', clipboardAnswered: () => new Promise<boolean>(resolve => answers.push(() => resolve(true))) },
     }
     const pane = {}
     const other = {}
@@ -736,7 +741,7 @@ test('paste to all and type into all reach only the desktops showing, and the co
             ctrlV: () => sent[i].push('Ctrl+V'),
             sendKeyboardEvent: (event: KeyboardEvent) => sent[i].push(`${event.type} ${event.code}`),
         },
-        files: { pasteClipboardFiles: () => false, clipboardAnswered: async () => true },
+        files: { pasteClipboardFiles: () => 'none', clipboardAnswered: async () => true },
         overlay: { classList: { toggle () { } } },
     }))
     svc.splitOf = () => split
@@ -924,4 +929,753 @@ test('FreeRDP text paste-to-all uses the short settling delay, not file acknowle
     assert.equal(resolved, false)
     t.mock.timers.tick(1)
     assert.equal(await result, true)
+})
+
+const flushMicrotasks = async () => {
+    for (let i = 0; i < 8; i++) {
+        await Promise.resolve()
+    }
+}
+
+/** Loads the bundled IronRDP RDP backend once for paste integration tests. */
+let bundledRdpPromise: Promise<any> | null = null
+function loadBundledRdp () {
+    if (!bundledRdpPromise) {
+        bundledRdpPromise = (async () => {
+            const root = fileURLToPath(new URL('../../', import.meta.url))
+            const rdp = await import(pathToFileURL(root + 'vendor/iron-remote-desktop-rdp.js').href)
+            await rdp.init('ERROR', fs.readFileSync(root + 'vendor/ironrdp_web_bg.wasm'))
+            return rdp
+        })()
+    }
+    return bundledRdpPromise
+}
+
+/** Minimal overlay/document setup for real FileTransfer instances in paste tests. */
+function pasteHarness (t: any, rdp: any, options: { freerdp?: boolean, coordinator?: any } = {}) {
+    const { FileTransfer } = require('../../dist/fileTransfer.js')
+    const { freeRDPFileProvider } = require('../../dist/freerdpFiles.js')
+    const prevDoc = (globalThis as any).document
+    const element = () => ({ className: '', textContent: '', title: '', append () { }, addEventListener () { }, remove () { } })
+    ;(globalThis as any).document = { createElement: element, activeElement: null, visibilityState: 'visible' }
+    t.after(() => { (globalThis as any).document = prevDoc })
+
+    const { svc } = service({ clipboard: 'both' })
+    const toasts: string[] = []
+    const layer = { addEventListener () { }, removeEventListener () { }, contains: () => false, classList: { add () { }, remove () { }, toggle () { } }, appendChild () { } }
+    const sent: string[] = []
+    const wire: any[] = []
+    const session: any = {
+        ...desktop('both'),
+        client: options.freerdp ? 'freerdp' : 'ironrdp',
+        visible: true,
+        ui: {
+            sendClipboardData: async () => { sent.push('clipboard') },
+            ctrlV: () => sent.push('Ctrl+V'),
+        },
+    }
+    const localOffers: number[] = []
+    const freerdpPackets: { type: string, data: Buffer }[] = []
+    let rdpArg = rdp
+    if (options.freerdp) {
+        const Provider = freeRDPFileProvider(
+            rdp.RdpFileTransferProvider,
+            (type: string, data: Buffer) => {
+                freerdpPackets.push({ type, data })
+                if (type === 'o') { wire.push(data) }
+            },
+            () => ({ toRemote: true, fromRemote: true }),
+            () => localOffers.push(Date.now()),
+        )
+        rdpArg = { RdpFileTransferProvider: Provider }
+    }
+    session.files = new FileTransfer(rdpArg, layer, (m: string) => session.log.push(m), () => ({ toRemote: true, fromRemote: true }))
+    const origToast = session.files.toast.bind(session.files)
+    session.files.toast = (text: string, actions: any[] = [], hideAfter = 6000) => {
+        toasts.push(text)
+        return origToast(text, actions, hideAfter)
+    }
+    if (!options.freerdp) {
+        session.files.provider.setSession({
+            invokeExtension: (ext: any) => {
+                wire.push(ext)
+            },
+        })
+    }
+    if (options.coordinator) {
+        session.files.provider.getFormatListCoordinator = () => options.coordinator
+        session.files.provider.getLastFileOffer = () => options.coordinator._lastFileOffer ?? null
+        const origSend = session.files.provider.sendInitiateFileCopy.bind(session.files.provider)
+        session.files.provider.sendInitiateFileCopy = (files: any[]) => {
+            const state = session.files.provider.uploadState
+            const offer = options.coordinator.announceFiles(() => origSend(files), state)
+            options.coordinator._lastFileOffer = offer
+        }
+        const origResp = session.files.provider.handleFormatListResponse.bind(session.files.provider)
+        session.files.provider.handleFormatListResponse = (ok: boolean) => {
+            const answered = options.coordinator.handleFormatListResponse(ok)
+            if (!ok && answered && (answered.kind !== 'files' || answered.owner !== session.files.provider.uploadState || answered.alreadySettled)) {
+                session.files.provider.emit('format-list-response', ok)
+                return
+            }
+            origResp(ok)
+        }
+    }
+    t.after(() => session.files.dispose())
+    const pane = {}
+    svc.sessions.set(pane, session)
+    const answer = async (ok: boolean) => {
+        session.files.provider.handleFormatListResponse(ok)
+        await settle()
+    }
+    return { svc, pane, session, sent, wire, toasts, freerdpPackets, answer }
+}
+
+test('outbound file answers are serialized and matched: earlier refusal keeps replacement upload alive and replacements coalesce', { skip: process.platform === 'win32' }, async t => {
+    const rdp = await loadBundledRdp()
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'trd-sec1-order-'))
+    t.after(() => { fs.rmSync(home, { recursive: true, force: true }); copied.splice(0) })
+    for (const name of ['a.txt', 'b.txt', 'c.txt']) { fs.writeFileSync(path.join(home, name), name) }
+    const copy = (name: string) => copied.splice(0, copied.length, path.join(home, name))
+
+    // A accepted, B refused: B waits on the wire until A is answered, A's acceptance does not paste B, and B's refusal pastes nothing.
+    {
+        const h = pasteHarness(t, rdp)
+        copy('a.txt')
+        assert.equal(h.svc.pasteClipboardFiles(h.pane), true)
+        copy('b.txt')
+        assert.equal(h.svc.pasteClipboardFiles(h.pane), true)
+        assert.equal(h.wire.length, 1, 'B waits behind unanswered A on the wire')
+        await h.answer(true)
+        assert.deepEqual(h.sent, [], 'A acceptance must not paste B')
+        assert.equal(h.wire.length, 2, 'B flushes onto the wire once A is answered')
+        await h.answer(false)
+        assert.deepEqual(h.sent, [], 'B refusal must not paste')
+        assert.match(h.session.log.join('\n'), /the remote refused the files/)
+    }
+
+    // A refused, B accepted: refusing A must NOT fail B's replacement upload, and B pastes on its own acceptance.
+    {
+        const h = pasteHarness(t, rdp)
+        copy('a.txt')
+        assert.equal(h.svc.pasteClipboardFiles(h.pane), true)
+        copy('b.txt')
+        assert.equal(h.svc.pasteClipboardFiles(h.pane), true)
+        assert.equal(h.wire.length, 1)
+        await h.answer(false)
+        assert.equal(h.session.files.provider.isUploadInProgress(), true, 'replacement upload B survives A refusal')
+        assert.ok(!h.toasts.some(msg => /rejected the file list/i.test(msg)), h.toasts.join('\n'))
+        assert.equal(h.wire.length, 2, 'B flushes onto the wire after A refusal')
+        assert.deepEqual(h.sent, [])
+        await h.answer(true)
+        assert.deepEqual(h.sent, ['Ctrl+V'])
+    }
+
+    // Coalescing A -> B -> C before A is answered: only A and C are sent on the wire.
+    {
+        const h = pasteHarness(t, rdp)
+        copy('a.txt'); h.svc.pasteClipboardFiles(h.pane)
+        copy('b.txt'); h.svc.pasteClipboardFiles(h.pane)
+        copy('c.txt'); h.svc.pasteClipboardFiles(h.pane)
+        assert.equal(h.wire.length, 1)
+        await h.answer(true)
+        assert.equal(h.wire.length, 2)
+        assert.deepEqual(h.sent, [])
+        await h.answer(true)
+        assert.deepEqual(h.sent, ['Ctrl+V'])
+    }
+})
+
+test('timed-out file offer pauses automatic file pastes once until resynchronized, late acceptance never grants a later offer, and text continues', { skip: process.platform === 'win32' }, async t => {
+    const rdp = await loadBundledRdp()
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'trd-sec1-timeout-'))
+    t.after(() => { fs.rmSync(home, { recursive: true, force: true }); copied.splice(0) })
+    for (const name of ['a.txt', 'b.txt']) { fs.writeFileSync(path.join(home, name), name) }
+    const copy = (name: string) => copied.splice(0, copied.length, path.join(home, name))
+
+    // Someone who never copies files: text pastes continue with zero file-desync notices even when no answer comes.
+    {
+        const h = pasteHarness(t, rdp)
+        copied.splice(0)
+        assert.equal(h.session.files.pasteClipboardFiles(), 'none')
+        assert.equal(h.svc.pasteToAll(h.pane), 1)
+        await flushMicrotasks()
+        t.mock.timers.tick(3000)
+        await flushMicrotasks()
+        assert.deepEqual(h.sent, ['clipboard', 'Ctrl+V'])
+        assert.deepEqual(h.toasts, [])
+    }
+
+    // Timeout on A: cancels A's paste, notifies once, pauses further automatic file pastes while text continues,
+    // late acceptance of A never grants permission to a queued manual drop B, and re-synchronization restores file paste.
+    {
+        const h = pasteHarness(t, rdp)
+        let resumed = 0
+        h.session.files.provider.onUploadFinished = () => resumed++
+
+        copy('a.txt')
+        assert.equal(h.svc.pasteClipboardFiles(h.pane), true)
+        assert.equal(h.wire.length, 1)
+        t.mock.timers.tick(3000)
+        await flushMicrotasks()
+        assert.deepEqual(h.sent, [], 'timed-out file offer must not paste')
+        const desyncToasts = h.toasts.filter(msg => /synchroniz/i.test(msg))
+        assert.equal(desyncToasts.length, 1, `expected one desync toast, got: ${h.toasts.join(' | ')}`)
+        assert.ok(resumed >= 1, 'monitoring resumes after file paste timeout so text monitoring is not blocked')
+
+        // While unsynchronized: automatic file pastes are paused and the user is NOT toasted a second time.
+        copy('b.txt')
+        assert.equal(h.session.files.pasteClipboardFiles(), 'failed')
+        assert.equal(h.svc.pasteToAll(h.pane), 1)
+        await flushMicrotasks()
+        assert.equal(h.wire.length, 1, 'no automatic file announcement while unsynchronized')
+        assert.deepEqual(h.sent, [], 'neither Ctrl+V nor text sent when files are paused')
+        assert.equal(h.toasts.filter(msg => /synchroniz/i.test(msg)).length, 1, 'user told only once')
+
+        // Pasting text continues while automatic file pastes are paused.
+        copied.splice(0)
+        assert.equal(h.session.files.pasteClipboardFiles(), 'none')
+        assert.equal(h.svc.pasteToAll(h.pane), 1)
+        await flushMicrotasks()
+        t.mock.timers.tick(3000)
+        await flushMicrotasks()
+        assert.deepEqual(h.sent, ['clipboard', 'Ctrl+V'])
+
+        // Late acceptance for A and text drains outstanding offers without pasting A, and re-synchronizes the channel.
+        h.sent.length = 0
+        h.session.files.provider.handleFormatListResponse(true) // A
+        h.session.files.provider.handleFormatListResponse(true) // text
+        await flushMicrotasks()
+        assert.deepEqual(h.sent, [])
+
+        // Now synchronized again: automatic file paste resumes.
+        copy('b.txt')
+        assert.equal(h.svc.pasteClipboardFiles(h.pane), true)
+        assert.equal(h.wire.length, 2)
+        h.session.files.provider.handleFormatListResponse(true)
+        await flushMicrotasks()
+        assert.deepEqual(h.sent, ['Ctrl+V'])
+    }
+
+    // Timeout on A, followed by a manual send B while A's slot is still reserved: A's late acceptance MUST NOT accept B.
+    {
+        const h = pasteHarness(t, rdp)
+        copy('a.txt')
+        h.svc.pasteClipboardFiles(h.pane)
+        t.mock.timers.tick(3000)
+        await flushMicrotasks()
+
+        // Manual drop B queues behind A's reserved wire slot.
+        h.session.files.send([new File(['b'], 'b.txt')])
+        let bResult: boolean | null = null
+        h.session.files.offerAnswered(3000).then((ok: boolean) => { bResult = ok })
+        assert.equal(h.wire.length, 1)
+
+        // Late acceptance of A drains A and flushes B, without resolving B as accepted.
+        h.session.files.provider.handleFormatListResponse(true)
+        await flushMicrotasks()
+        assert.equal(bResult, null, 'late acceptance of A must not grant permission to B')
+        assert.equal(h.wire.length, 2)
+
+        // B's own refusal rejects B.
+        h.session.files.provider.handleFormatListResponse(false)
+        await flushMicrotasks()
+        assert.equal(bResult, false)
+    }
+})
+
+test('overlapping files and text correlate answers, failed clipboard reads leave no queue entry, drops and picks register, and component announcements serialize ahead of files', { skip: process.platform === 'win32' }, async t => {
+    const rdp = await loadBundledRdp()
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'trd-sec1-overlap-'))
+    t.after(() => { fs.rmSync(home, { recursive: true, force: true }); copied.splice(0) })
+    fs.writeFileSync(path.join(home, 'a.txt'), 'a')
+    const copy = (name: string) => copied.splice(0, copied.length, path.join(home, name))
+
+    // Failed clipboard read creates no queue entry: a following file paste goes straight to wire and succeeds on its first answer.
+    {
+        const h = pasteHarness(t, rdp)
+        h.session.ui.sendClipboardData = async () => { throw new Error('clipboard empty') }
+        copied.splice(0)
+        assert.equal(await h.svc.sendClipboard(h.session), true)
+        copy('a.txt')
+        assert.equal(h.svc.pasteClipboardFiles(h.pane), true)
+        assert.equal(h.wire.length, 1, 'failed text read left no queue entry ahead of files')
+        await h.answer(true)
+        assert.deepEqual(h.sent, ['Ctrl+V'])
+    }
+
+    // Overlapping files then manual text: files answer does not resolve text; text waits for its own answer.
+    {
+        const h = pasteHarness(t, rdp)
+        copy('a.txt')
+        h.svc.pasteClipboardFiles(h.pane)
+        copied.splice(0)
+        h.svc.pasteToAll(h.pane)
+        await settle()
+        assert.deepEqual(h.sent, ['clipboard'])
+        // First answer belongs to files (superseded); text must NOT paste yet.
+        await h.answer(false)
+        assert.deepEqual(h.sent, ['clipboard'])
+        // Second answer belongs to text.
+        await h.answer(true)
+        assert.deepEqual(h.sent, ['clipboard', 'Ctrl+V'])
+    }
+
+    // Drops and picked files register actual announcements so a following paste waits for their answer.
+    {
+        const h = pasteHarness(t, rdp)
+        h.session.files.provider.showFilePicker = async () => [new File(['p'], 'picked.txt')]
+        await h.session.files.pickAndSend()
+        assert.equal(h.wire.length, 1)
+        copy('a.txt')
+        h.svc.pasteClipboardFiles(h.pane)
+        assert.equal(h.wire.length, 1, 'paste waits behind unanswered picked-file announcement')
+        await h.answer(true)
+        assert.equal(h.wire.length, 2)
+        assert.deepEqual(h.sent, [])
+        await h.answer(true)
+        assert.deepEqual(h.sent, ['Ctrl+V'])
+    }
+
+    // Focused component automatic/empty announcement preceding files through a shared coordinator.
+    {
+        let seq = 0
+        const outstanding: any[] = []
+        let queued: any = null
+        const syncListeners = new Set<() => void>()
+        const annListeners = new Set<(kind: string, id: number) => void>()
+        const sharedCoordinator: any = {
+            isSynchronized: () => true,
+            onSynchronized: (fn: () => void) => { syncListeners.add(fn); return () => syncListeners.delete(fn) },
+            onAnnouncement: (fn: (k: string, id: number) => void) => { annListeners.add(fn); return () => annListeners.delete(fn) },
+            takeLastManualClipboardOffer: () => null,
+            announceClipboard () {
+                const entry = { id: ++seq, kind: 'clipboard', settled: false }
+                outstanding.push(entry)
+                annListeners.forEach(fn => fn('clipboard', entry.id))
+            },
+            announceFiles (send: () => void, owner?: unknown) {
+                let resolve!: (o: string) => void
+                const answered = new Promise<string>(r => { resolve = r })
+                const entry: any = { id: ++seq, kind: 'files', owner, send, answered, resolve, settled: false }
+                annListeners.forEach(fn => fn('files', entry.id))
+                if (outstanding.length === 0) { outstanding.push(entry); send() } else { queued = entry }
+                return { id: entry.id, kind: 'files', answered, markTimedOut () {}, cancelIfUnsent () { if (queued === entry) queued = null } }
+            },
+            handleFormatListResponse (ok: boolean) {
+                const answered = outstanding.shift()
+                if (!answered) return null
+                const alreadySettled = answered.settled
+                answered.settled = true
+                answered.resolve?.(ok ? 'accepted' : 'refused')
+                if (outstanding.length === 0 && queued) {
+                    const next = queued; queued = null
+                    outstanding.push(next); next.send()
+                }
+                return { id: answered.id, kind: answered.kind, owner: answered.owner, alreadySettled }
+            },
+        }
+        const h = pasteHarness(t, rdp, { coordinator: sharedCoordinator })
+        // Focused component sends automatic text/empty announcement before files.
+        sharedCoordinator.announceClipboard()
+        copy('a.txt')
+        assert.equal(h.svc.pasteClipboardFiles(h.pane), true)
+        assert.equal(h.wire.length, 0, 'files wait behind focused component announcement')
+        // Refusal of the automatic announcement must neither fail nor resolve the file paste.
+        await h.answer(false)
+        assert.equal(h.session.files.provider.isUploadInProgress(), true)
+        assert.equal(h.wire.length, 1, 'files flushed once preceding announcement is answered')
+        assert.deepEqual(h.sent, [])
+        await h.answer(true)
+        assert.deepEqual(h.sent, ['Ctrl+V'])
+    }
+})
+
+test('FreeRDP cancels superseded file waits immediately, acts only on the latest generation, and pauses automatic file pastes on timeout until resynchronized', { skip: process.platform === 'win32' }, async t => {
+    const rdp = await loadBundledRdp()
+    const { numbers } = require('../../dist/freerdp.js')
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'trd-sec1-freerdp-'))
+    t.after(() => { fs.rmSync(home, { recursive: true, force: true }); copied.splice(0) })
+    for (const name of ['a.txt', 'b.txt']) { fs.writeFileSync(path.join(home, name), name) }
+    const copy = (name: string) => copied.splice(0, copied.length, path.join(home, name))
+
+    const h = pasteHarness(t, rdp, { freerdp: true })
+    copy('a.txt')
+    assert.equal(h.svc.pasteClipboardFiles(h.pane), true)
+    copy('b.txt')
+    assert.equal(h.svc.pasteClipboardFiles(h.pane), true)
+    assert.equal(h.wire.length, 2, 'FreeRDP hands both generations to its helper')
+    // Generation 1 answer is filtered by freeRDPFileProvider and must not paste B.
+    h.session.files.provider.receive('a', Buffer.concat([numbers(1), Buffer.from([1])]))
+    await settle()
+    assert.deepEqual(h.sent, [])
+    // Generation 2 answer pastes B once.
+    h.session.files.provider.receive('a', Buffer.concat([numbers(2), Buffer.from([1])]))
+    await settle()
+    assert.deepEqual(h.sent, ['Ctrl+V'])
+    assert.match(h.session.log.join('\n'), /another clipboard offer replaced this one/)
+
+    // FreeRDP timeout: pauses automatic file pastes (told once), releases filesBlockingText() so text polling resumes,
+    // and re-synchronizes once a later response arrives.
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const h2 = pasteHarness(t, rdp, { freerdp: true })
+    copy('a.txt')
+    assert.equal(h2.svc.pasteClipboardFiles(h2.pane), true)
+    assert.equal(h2.session.files.filesBlockingText(), true)
+    t.mock.timers.tick(3000)
+    await flushMicrotasks()
+    assert.deepEqual(h2.sent, [])
+    assert.equal(h2.session.files.filesBlockingText(), false, 'text polling resumes after FreeRDP file timeout')
+    assert.equal(h2.toasts.filter(msg => /synchroniz/i.test(msg)).length, 1)
+    copy('b.txt')
+    assert.equal(h2.session.files.pasteClipboardFiles(), 'failed')
+    assert.equal(h2.toasts.filter(msg => /synchroniz/i.test(msg)).length, 1)
+    // A later response re-synchronizes FreeRDP so automatic file pastes resume.
+    h2.session.files.provider.receive('a', Buffer.concat([numbers(1), Buffer.from([1])]))
+    await flushMicrotasks()
+    assert.deepEqual(h2.sent, [])
+    assert.equal(h2.svc.pasteClipboardFiles(h2.pane), true)
+    h2.session.files.provider.receive('a', Buffer.concat([numbers(2), Buffer.from([1])]))
+    await flushMicrotasks()
+    assert.deepEqual(h2.sent, ['Ctrl+V'])
+})
+
+test('failed file offers (FreeRDP 4 GiB limit, synchronous throw, or earlier upload failing after a replacement starts) leave no queue entry and never paste', { skip: process.platform === 'win32' }, async t => {
+    const rdp = await loadBundledRdp()
+    const { numbers } = require('../../dist/freerdp.js')
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'trd-sec2-failed-'))
+    t.after(() => { fs.rmSync(home, { recursive: true, force: true }); copied.splice(0) })
+    const okFile = path.join(home, 'ok.bin')
+    const maxFile = path.join(home, 'max.bin')
+    const tooBigFile = path.join(home, 'toobig.bin')
+    fs.writeFileSync(okFile, 'ok')
+    // Sparse files so 4 GiB-1 and 4 GiB take zero disk blocks while exercising real entriesFor + encodeFileList.
+    for (const [filePath, size] of [[maxFile, 0xffffffff], [tooBigFile, 0x1_0000_0000]] as const) {
+        const fd = fs.openSync(filePath, 'w')
+        try { fs.ftruncateSync(fd, size) } finally { fs.closeSync(fd) }
+    }
+
+    // 4 GiB - 1 byte: succeeds and pastes on acceptance.
+    {
+        const h = pasteHarness(t, rdp, { freerdp: true })
+        copied.splice(0, copied.length, maxFile)
+        assert.equal(h.session.files.pasteClipboardFiles(), 'offered')
+        assert.equal(h.wire.length, 1)
+        const wait = h.session.files.offerAnswered(3000)
+        h.session.files.provider.receive('a', Buffer.concat([numbers(1), Buffer.from([1])]))
+        assert.equal(await wait, true)
+    }
+
+    // Exactly 4 GiB: encodeFileList throws inside RdpFileTransferProvider.uploadFiles -> consumed ('failed'),
+    // zero announcements, zero pastes even after 3 seconds, zero broadcast text, and no queue entry left behind.
+    {
+        const h = pasteHarness(t, rdp, { freerdp: true })
+        copied.splice(0, copied.length, tooBigFile)
+        assert.equal(h.svc.pasteClipboardFiles(h.pane), true, 'focused paste consumes the failed 4 GiB offer')
+        assert.equal(h.svc.pasteToAll(h.pane), 1)
+        assert.equal(h.wire.length, 0, '4 GiB file produces zero announcements')
+        t.mock.timers.tick(3500)
+        await flushMicrotasks()
+        assert.deepEqual(h.sent, [], '4 GiB file produces zero pastes and zero text sends after 3s')
+
+        // A valid file afterwards starts cleanly with no stale queue entry ahead of it.
+        copied.splice(0, copied.length, okFile)
+        assert.equal(h.svc.pasteClipboardFiles(h.pane), true)
+        assert.equal(h.wire.length, 1)
+        h.session.files.provider.receive('a', Buffer.concat([numbers(1), Buffer.from([1])]))
+        await flushMicrotasks()
+        assert.deepEqual(h.sent, ['Ctrl+V'])
+    }
+
+    // Synchronous throw directly from provider.uploadFiles: consumed, no queue entry, no paste.
+    {
+        const h = pasteHarness(t, rdp)
+        const origUpload = h.session.files.provider.uploadFiles.bind(h.session.files.provider)
+        let shouldThrow = true
+        h.session.files.provider.uploadFiles = (entries: any[]) => {
+            if (shouldThrow) throw new Error('sync upload failure')
+            return origUpload(entries)
+        }
+        copied.splice(0, copied.length, okFile)
+        assert.equal(h.session.files.pasteClipboardFiles(), 'failed')
+        assert.equal(h.svc.pasteToAll(h.pane), 1)
+        t.mock.timers.tick(3500)
+        await flushMicrotasks()
+        assert.deepEqual(h.sent, [])
+        shouldThrow = false
+        assert.equal(h.svc.pasteClipboardFiles(h.pane), true)
+        assert.equal(h.wire.length, 1)
+        h.session.files.provider.handleFormatListResponse(true)
+        await flushMicrotasks()
+        assert.deepEqual(h.sent, ['Ctrl+V'])
+    }
+
+    // Offer A failing asynchronously after offer B starts must NOT cancel B.
+    {
+        const h = pasteHarness(t, rdp)
+        let rejectA!: (err: Error) => void
+        const origUpload = h.session.files.provider.uploadFiles.bind(h.session.files.provider)
+        let calls = 0
+        h.session.files.provider.uploadFiles = (entries: any[]) => {
+            calls++
+            const handle = origUpload(entries)
+            if (calls === 1) {
+                return { transferIds: handle.transferIds, completion: new Promise<void>((_, reject) => { rejectA = reject }) }
+            }
+            return handle
+        }
+        copied.splice(0, copied.length, okFile)
+        assert.equal(h.svc.pasteClipboardFiles(h.pane), true)
+        copied.splice(0, copied.length, maxFile)
+        assert.equal(h.svc.pasteClipboardFiles(h.pane), true)
+        // A's completion rejects after B has started.
+        rejectA(new Error('late A failure'))
+        await flushMicrotasks()
+        // Answer A, then answer B -> B must still paste!
+        h.session.files.provider.handleFormatListResponse(true)
+        h.session.files.provider.handleFormatListResponse(true)
+        await flushMicrotasks()
+        assert.deepEqual(h.sent, ['Ctrl+V'])
+    }
+})
+
+test('mapped Command routed through DesktopKeyboard preserves held left or right Ctrl on focused and broadcast FreeRDP views independently', { skip: process.platform === 'win32' }, async t => {
+    const rdp = await loadBundledRdp()
+    const { DesktopKeyboard } = require('../../dist/keyboard.js')
+    const { FreeRDPView } = require('../../dist/freerdpView.js')
+    const { FileTransfer } = require('../../dist/fileTransfer.js')
+    const page = installDocument()
+    t.after(page.restore)
+    const prevPlatform = Object.getOwnPropertyDescriptor(process, 'platform')
+    Object.defineProperty(process, 'platform', { configurable: true, value: 'darwin' })
+    t.after(() => { if (prevPlatform) Object.defineProperty(process, 'platform', prevPlatform) })
+
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'trd-sec3-cmd-'))
+    t.after(() => { fs.rmSync(home, { recursive: true, force: true }); copied.splice(0) })
+    fs.writeFileSync(path.join(home, 'a.txt'), 'a')
+    copied.splice(0, copied.length, path.join(home, 'a.txt'))
+
+    const { svc } = service({ clipboard: 'both', macShortcuts: true })
+    const makePane = (name: string) => {
+        const hostEl = new FakeElement()
+        const desktopEl = hostEl.appendChild(new FakeElement('div'))
+        desktopEl.classList.add('trd-freerdp')
+        const packets: number[][] = []
+        const view = Object.create(FreeRDPView.prototype)
+        Object.assign(view, {
+            element: desktopEl, visible: true, readOnly: false, buttons: 0, pointerId: null, pointerPosition: { x: 0, y: 0 },
+            unicode: true, pressed: new Map(),
+            native: { send: (type: string, data: Buffer) => {
+                if (type === 'K') packets.push([data.readUInt32BE(0), data.readUInt32BE(4), data.readUInt32BE(8)])
+            } },
+        })
+        const pane = { profile: { type: 'rdp' }, element: { nativeElement: hostEl } }
+        const layer = { addEventListener () { }, removeEventListener () { }, contains: () => false, classList: { add () { }, remove () { }, toggle () { } }, appendChild () { } }
+        const session: any = {
+            ...desktop('both'), spec: { id: `${name}:3389`, name }, visible: true, ui: view, keysDown: new Map(),
+            noteKey (type: string, init: any) { type === 'keydown' ? this.keysDown.set(init.code, init) : this.keysDown.delete(init.code) },
+        }
+        session.files = new FileTransfer(rdp, layer, (m: string) => session.log.push(m), () => ({ toRemote: true, fromRemote: true }))
+        session.files.provider.setSession({ invokeExtension () { } })
+        t.after(() => session.files.dispose())
+        svc.sessions.set(pane, session)
+        return { pane, desktopEl, session, view, packets }
+    }
+
+    const focused = makePane('Focused')
+    const broadcast = makePane('Broadcast')
+    const { SplitTabComponent } = require('tabby-core')
+    const split = Object.assign(new SplitTabComponent(), {
+        getAllTabs: () => [focused.pane, broadcast.pane],
+        getFocusedTab: () => focused.pane,
+    })
+    svc.splitOf = () => split
+    svc.broadcast.add(split)
+    svc.app.tabs = [split]
+    svc.app.activeTab = split
+
+    const keyboard = new DesktopKeyboard(svc.app, {}, svc, { runOutsideAngular: (f: () => void) => f() })
+    focused.desktopEl.focus()
+
+    const prevWindow = (globalThis as any).window
+    const prevKeyEvent = (globalThis as any).KeyboardEvent
+    t.after(() => { (globalThis as any).window = prevWindow; (globalThis as any).KeyboardEvent = prevKeyEvent })
+    ;(globalThis as any).KeyboardEvent = class {
+        defaultPrevented = false
+        stopped = false
+        constructor (readonly type: string, init: Record<string, unknown> = {}) { Object.assign(this, init) }
+        preventDefault () { this.defaultPrevented = true }
+        stopImmediatePropagation () { this.stopped = true }
+    }
+    ;(globalThis as any).window = {
+        dispatchEvent (event: any) {
+            if ((keyboard as any).copies.has(event)) { focused.view.sendKeyboardEvent(event) }
+            return true
+        },
+    }
+
+    // Forwarded window events go to the focused FreeRDPView listener (mirroring FreeRDPView's window listener).
+    const dispatch = (type: string, init: KeyboardEventInit) => {
+        const event = new KeyboardEvent(type, { ...init, cancelable: true })
+        ;(keyboard as any).route(event)
+        if (!event.defaultPrevented) { focused.view.sendKeyboardEvent(event) }
+    }
+
+    for (const [metaCode, ctrlScan] of [['MetaLeft', 0x1d], ['MetaRight', 0x11d]] as const) {
+        focused.packets.length = 0
+        broadcast.packets.length = 0
+        dispatch('keydown', { code: metaCode, key: 'Meta', metaKey: true })
+        dispatch('keydown', { code: 'KeyV', key: 'v', metaKey: true })
+        focused.session.files.provider.handleFormatListResponse(true)
+        broadcast.session.files.provider.handleFormatListResponse(true)
+        await settle()
+        // Follow with Cmd+A (mapped to Ctrl+A), release Cmd, then plain A.
+        dispatch('keydown', { code: 'KeyA', key: 'a', metaKey: true })
+        dispatch('keyup', { code: metaCode, key: 'Meta', metaKey: false })
+        dispatch('keydown', { code: 'KeyA', key: 'a' })
+        dispatch('keyup', { code: 'KeyA', key: 'a' })
+
+        const expected = [
+            [0, ctrlScan, 0],
+            [0, 0x2f, 0], [0x8000, 0x2f, 0],
+            [0, 0x1e, 0], [0x8000, 0x1e, 0],
+            [0x8000, ctrlScan, 0],
+            [0, 0, 0x61], [0x8000, 0, 0x61],
+        ]
+        assert.deepEqual(focused.packets, expected, `focused ${metaCode}`)
+        assert.deepEqual(broadcast.packets, expected, `broadcast ${metaCode}`)
+
+        // Reset activePaste by revoking before next iteration.
+        focused.session.files.revoke()
+        broadcast.session.files.revoke()
+    }
+
+    // Independent modifier state: focused recipient blurs (releasing Ctrl), while broadcast recipient keeps Right Ctrl held.
+    focused.packets.length = 0
+    broadcast.packets.length = 0
+    dispatch('keydown', { code: 'MetaRight', key: 'Meta', metaKey: true })
+    focused.view.releaseInput()
+    focused.packets.length = 0
+    broadcast.packets.length = 0
+    dispatch('keydown', { code: 'KeyV', key: 'v', metaKey: true })
+    focused.session.files.provider.handleFormatListResponse(true)
+    broadcast.session.files.provider.handleFormatListResponse(true)
+    await settle()
+    assert.deepEqual(focused.packets, [[0, 0x1d, 0], [0, 0x2f, 0], [0x8000, 0x2f, 0], [0x8000, 0x1d, 0]], 'blurred focused gets full chord')
+    assert.deepEqual(broadcast.packets, [[0, 0x2f, 0], [0x8000, 0x2f, 0]], 'broadcast keeps Right Ctrl held')
+
+    // Focused non-broadcast pane: release Command BEFORE acceptance -> full chord is sent when accepted.
+    svc.broadcast.delete(split)
+    focused.session.files.revoke()
+    broadcast.session.files.revoke()
+    focused.view.releaseInput()
+    focused.packets.length = 0
+    broadcast.packets.length = 0
+    dispatch('keydown', { code: 'MetaLeft', key: 'Meta', metaKey: true })
+    dispatch('keydown', { code: 'KeyV', key: 'v', metaKey: true })
+    dispatch('keyup', { code: 'MetaLeft', key: 'Meta', metaKey: false })
+    focused.session.files.provider.handleFormatListResponse(true)
+    await settle()
+    assert.deepEqual(focused.packets, [
+        [0, 0x1d, 0],
+        [0x8000, 0x1d, 0],
+        [0, 0x1d, 0], [0, 0x2f, 0], [0x8000, 0x2f, 0], [0x8000, 0x1d, 0],
+    ], 'released before acceptance sends full chord on focused non-broadcast pane')
+    assert.deepEqual(broadcast.packets, [], 'non-broadcast paste does not touch other pane')
+})
+
+test('broadcasting identical files twice before acceptance and once after sends one offer, two chords and no text, and invalidates on refusal, replacement or reconnection', { skip: process.platform === 'win32' }, async t => {
+    const rdp = await loadBundledRdp()
+    const { FileTransfer } = require('../../dist/fileTransfer.js')
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'trd-sec4-bcast-'))
+    t.after(() => { fs.rmSync(home, { recursive: true, force: true }); copied.splice(0) })
+    for (const name of ['a.txt', 'b.txt']) { fs.writeFileSync(path.join(home, name), name) }
+    const copy = (name: string) => copied.splice(0, copied.length, path.join(home, name))
+
+    // Broadcast identical files twice before acceptance and once after, before copying finishes:
+    // expect 1 announcement, 2 chords, 0 text sends.
+    {
+        const h = pasteHarness(t, rdp)
+        copy('a.txt')
+        h.svc.pasteToAll(h.pane)
+        h.svc.pasteToAll(h.pane)
+        assert.equal(h.wire.length, 1, 'second broadcast before acceptance does not re-announce')
+        assert.deepEqual(h.sent, [], 'no chord or text before acceptance')
+        await h.answer(true)
+        assert.deepEqual(h.sent, ['Ctrl+V'], 'first chord sent on acceptance')
+        h.svc.pasteToAll(h.pane)
+        await settle()
+        assert.equal(h.wire.length, 1, 'third broadcast after acceptance does not re-announce')
+        assert.deepEqual(h.sent, ['Ctrl+V', 'Ctrl+V'], 'second chord sent immediately without text')
+    }
+
+    // Refusal invalidates the offer: 0 chords, 0 text sends, and a later broadcast re-announces instead of reusing acceptance.
+    {
+        const h = pasteHarness(t, rdp)
+        copy('a.txt')
+        h.svc.pasteToAll(h.pane)
+        await h.answer(false)
+        assert.deepEqual(h.sent, [])
+        h.svc.pasteToAll(h.pane)
+        assert.equal(h.wire.length, 2, 'broadcast after refusal re-announces')
+        await h.answer(true)
+        assert.deepEqual(h.sent, ['Ctrl+V'])
+    }
+
+    // Replacement (different files / drop / revoke) invalidates acceptance: re-pasting the earlier files re-announces them.
+    {
+        const h = pasteHarness(t, rdp)
+        copy('a.txt')
+        h.svc.pasteToAll(h.pane)
+        await h.answer(true)
+        assert.deepEqual(h.sent, ['Ctrl+V'])
+        // Withdraw / replace with another file, then go back to a.txt.
+        h.session.files.revoke()
+        h.svc.pasteToAll(h.pane)
+        assert.equal(h.wire.length, 2, 'revoked offer is re-announced instead of treated as accepted')
+        await h.answer(true)
+        assert.deepEqual(h.sent, ['Ctrl+V', 'Ctrl+V'])
+        // Replace with a dropped file.
+        h.session.files.send([new File(['drop'], 'drop.txt')])
+        await h.answer(true)
+        h.svc.pasteToAll(h.pane)
+        assert.equal(h.wire.length, 4, 'replaced offer is re-announced instead of treated as accepted')
+        await h.answer(true)
+        assert.deepEqual(h.sent, ['Ctrl+V', 'Ctrl+V', 'Ctrl+V'])
+    }
+
+    // Reconnection: DesktopSession survives with a new ui and files instance.
+    // An answer from the old connection must NEVER paste onto the new connection, and a new broadcast announces fresh.
+    {
+        const h = pasteHarness(t, rdp)
+        copy('a.txt')
+        const oldFiles = h.session.files
+        h.svc.pasteToAll(h.pane)
+        assert.equal(h.wire.length, 1)
+
+        // Simulate reconnection on the SAME DesktopSession object (new ui and new FileTransfer).
+        const newSent: string[] = []
+        const newWire: any[] = []
+        const layer = { addEventListener () { }, removeEventListener () { }, contains: () => false, classList: { add () { }, remove () { }, toggle () { } }, appendChild () { } }
+        h.session.ui = { sendClipboardData: async () => { newSent.push('clipboard') }, ctrlV: () => newSent.push('Ctrl+V') }
+        h.session.files = new FileTransfer(rdp, layer, (m: string) => h.session.log.push(m), () => ({ toRemote: true, fromRemote: true }))
+        h.session.files.provider.setSession({ invokeExtension: (ext: any) => newWire.push(ext) })
+        t.after(() => h.session.files.dispose())
+
+        // Even if the old provider emits acceptance right as/before it is disposed, new ui receives NOTHING.
+        oldFiles.provider.handleFormatListResponse(true)
+        oldFiles.dispose()
+        await settle()
+        assert.deepEqual(h.sent, [])
+        assert.deepEqual(newSent, [], 'old connection acceptance must not paste into reconnected ui')
+
+        // Broadcasting on the reconnected session announces fresh on the new FileTransfer.
+        h.svc.pasteToAll(h.pane)
+        assert.equal(newWire.length, 1)
+        h.session.files.provider.handleFormatListResponse(true)
+        await settle()
+        assert.deepEqual(newSent, ['Ctrl+V'])
+    }
 })

@@ -27,7 +27,7 @@ import { askDesktop, formatAddress } from './desktopForm'
 import { accountKey, accountsOf, ASK_GATEWAY_ACCOUNT, newAccountId, SavedAccount, signInName, signInParts } from './accounts'
 import { ACCOUNT_REMEMBER_UNAVAILABLE, AccountRevisions } from './accountRevisions'
 import { NewAccountInput, STYLE as ACCOUNT_FORM_STYLE } from './accountForm'
-import { createDesktopToast, FileTransfer, STYLE as FILES_STYLE, uniquePath } from './fileTransfer'
+import { createDesktopToast, FilePasteOutcome, FileTransfer, STYLE as FILES_STYLE, uniquePath } from './fileTransfer'
 import { configText, desktopIdOf, DesktopSpec, desktopsFor, DIRECT_KEY, entryText, ExtraDesktopConfig, isDesktopEntry, keyFields, keyParts, keyUser, OWN_DESKTOP, OwnDesktopFound, isLoginOf, sessionKey, signsInAs, specOf, userScope, xrdpUnasked } from './desktops'
 import { RemoteDesktopHelp } from './help'
 import { configNumber, OSD_STYLE, OsdSettings, osdSettings, renderOsd } from './osd'
@@ -3366,32 +3366,90 @@ export class RemoteDesktopService {
         }
         for (const { pane: into, session } of targets) {
             // Each pastes once it has taken in the new clipboard, however long that takes it.
-            const offered = session.files?.pasteClipboardFiles() ?? false
-            // Taken with nothing it could send (see FileTransfer.pasteClipboardFiles, which logs why): the remote
-            // wasn't asked, and didn't refuse anything.
-            const nothing = offered && session.files!.nothingOffered
-            ;(offered ? session.files!.offerAnswered() : this.sendClipboard(session)).then(ok => {
-                if (!ok) {
-                    session.log.push(nothing ? 'paste to all desktops: no Ctrl+V: none of the files copied here could be sent'
-                        : `paste to all desktops: the remote refused the ${offered ? 'files' : 'clipboard'}`)
-                    return
-                }
-                // That can take seconds. Ctrl+V goes only if the desktop still takes a paste from here: not once the
-                // clipboard narrowed for it, or it went view only, out of sight or away meanwhile (`visible` stays true
-                // in a tab in the background, which isn't in view).
-                if (this.sessions.get(into) !== session || !this.takesAll(into, session) || !this.inView(into, session) || !this.clipboardWaysOf(session).toRemote) {
-                    session.log.push('paste to all desktops: no Ctrl+V: the desktop stopped taking a paste from here meanwhile')
-                    return
-                }
-                try {
-                    session.ui.ctrlV()
-                    session.log.push('keys: Ctrl+V (paste to all desktops)')
-                } catch (e: any) {
-                    session.log.push(`paste to all desktops: ${e?.message ?? e}`)
-                }
-            })
+            const outcome = session.files?.pasteClipboardFiles() ?? 'none'
+            if (outcome === 'none') {
+                this.pasteOnce(into, session, this.sendClipboard(session), 'paste to all desktops', 'clipboard')
+            } else {
+                this.pasteOffered(into, session, outcome, 'paste to all desktops')
+            }
         }
         return targets.length
+    }
+
+    /** Handles a non-'none' FileTransfer.pasteClipboardFiles() outcome for either focused or broadcast paste. */
+    private pasteOffered (pane: DesktopPane, session: DesktopSession, outcome: Exclude<FilePasteOutcome, 'none'>, what: string): void {
+        if (outcome === 'waiting') {
+            return
+        }
+        if (outcome === 'failed') {
+            const reason = session.files?.lastPasteReason()
+            if (reason === 'nothing') {
+                session.log.push(`${what}: no Ctrl+V: none of the files copied here could be sent`)
+            } else if (reason === 'desynchronized') {
+                session.log.push(`${what}: no Ctrl+V: automatic file pastes are paused until the clipboard synchronizes`)
+            } else {
+                session.log.push(`${what}: no Ctrl+V: the files copied here could not be offered`)
+            }
+            return
+        }
+        if (outcome === 'accepted') {
+            if (this.sessions.get(pane) !== session || !this.takesAll(pane, session) || !this.inView(pane, session) || !this.clipboardWaysOf(session).toRemote) {
+                session.log.push(`${what}: no Ctrl+V: the desktop stopped taking a paste from here meanwhile`)
+                return
+            }
+            this.pressPaste(session, what)
+            return
+        }
+        const files = session.files!
+        const offerId = files.currentOfferId()
+        this.pasteOnce(pane, session, files.offerAnswered(), what, 'files', offerId)
+    }
+
+    /** Sends Ctrl+V once `taken` resolves true, provided the original connection and transfer instance still take a paste. */
+    private pasteOnce (
+        pane: DesktopPane,
+        session: DesktopSession,
+        taken: Promise<boolean>,
+        what: string,
+        kind: 'files' | 'clipboard',
+        offerId?: number,
+    ): void {
+        const { ui, files } = session
+        taken.then(ok => {
+            if (!ok) {
+                const reason = kind === 'files' ? files?.outcomeReason(offerId) : undefined
+                if (reason === 'superseded') {
+                    session.log.push(`${what}: no Ctrl+V: another clipboard offer replaced this one meanwhile`)
+                } else if (reason === 'timeout') {
+                    session.log.push(`${what}: no Ctrl+V: the remote did not answer the file offer in time`)
+                } else if (reason === 'failed') {
+                    session.log.push(`${what}: no Ctrl+V: the file offer failed before it was accepted`)
+                } else {
+                    session.log.push(`${what}: the remote refused the ${kind}`)
+                }
+                return
+            }
+            // That can take seconds. Ctrl+V goes only if this is still the original connection and transfer instance
+            // (a DesktopSession can survive reconnection) and the desktop still takes a paste from here: not once the
+            // clipboard narrowed for it, or it went view only, out of sight or away meanwhile (`visible` stays true in
+            // a tab in the background, which isn't in view).
+            if (this.sessions.get(pane) !== session || session.ui !== ui || session.files !== files
+                || !this.takesAll(pane, session) || !this.inView(pane, session) || !this.clipboardWaysOf(session).toRemote) {
+                session.log.push(`${what}: no Ctrl+V: the desktop stopped taking a paste from here meanwhile`)
+                return
+            }
+            this.pressPaste(session, what)
+        })
+    }
+
+    /** Delegates the paste chord to the active client adapter so held Ctrl state is preserved per recipient. */
+    private pressPaste (session: DesktopSession, what: string): void {
+        try {
+            session.ui.ctrlV()
+            session.log.push(`keys: Ctrl+V (${what})`)
+        } catch (e: any) {
+            session.log.push(`${what}: ${e?.message ?? e}`)
+        }
     }
 
     /**
@@ -3404,29 +3462,31 @@ export class RemoteDesktopService {
         if (!this.clipboardWaysOf(session).toRemote) {
             return false
         }
-        // FreeRDP's generation-tagged acknowledgements are for file offers only. Text keeps
-        // the original short settling delay instead of waiting for an unrelated file event.
-        const answered = (session.client !== 'freerdp' ? session.files?.clipboardAnswered() : undefined)
-            ?? new Promise<boolean>(resolve => setTimeout(() => resolve(true), 300))
         try {
             await session.ui.sendClipboardData()
         } catch (e: any) {
-            // Nothing it can send (an empty clipboard, a kind it doesn't carry).
+            // Nothing it can send (an empty clipboard, a kind it doesn't carry): creates no answer to wait for.
             session.log.push(`paste to all desktops: clipboard not sent: ${e?.backtrace?.() ?? e?.message ?? e}`)
             return true
         }
-        return answered
+        // FreeRDP's generation-tagged acknowledgements are for file offers only. Text keeps
+        // the original short settling delay instead of waiting for an unrelated file event.
+        return (session.client !== 'freerdp' ? session.files?.clipboardAnswered() : undefined)
+            ?? new Promise<boolean>(resolve => setTimeout(() => resolve(true), 300))
     }
 
-    /** Resolves when the pane's desktop has taken in the files just offered to it, so a paste then gets them. */
-    pasteReady (pane: DesktopPane): Promise<boolean> {
-        return this.sessions.get(pane)?.files?.offerAnswered() ?? Promise.resolve(true)
-    }
-
-    /** ⌘V on the pane's desktop: offers files copied here for it (see FileTransfer.pasteClipboardFiles). */
+    /** ⌘V (Ctrl+V) on the pane's desktop: handles files copied here (see FileTransfer.pasteClipboardFiles). */
     pasteClipboardFiles (pane: DesktopPane): boolean {
         const session = this.sessions.get(pane)
-        return !!session?.files && this.isConnected(pane) && !session.viewOnly && session.files.pasteClipboardFiles()
+        if (!session?.files || !this.isConnected(pane) || session.viewOnly) {
+            return false
+        }
+        const outcome = session.files.pasteClipboardFiles()
+        if (outcome === 'none') {
+            return false
+        }
+        this.pasteOffered(pane, session, outcome, 'files copied here')
+        return true
     }
 
     /** Status log of the pane's desktop session (for tests and troubleshooting). */
@@ -4457,7 +4517,7 @@ export class RemoteDesktopService {
             () => clipboard.localFiles())
         session.files = new FileTransfer({ RdpFileTransferProvider: Provider }, session.overlay,
             message => session.log.push(message), () => session.viewOnly ? { toRemote: false, fromRemote: false } : this.clipboardWaysOf(session))
-        clipboard.filesPending = () => session.files?.provider.isUploadInProgress() ?? false
+        clipboard.filesPending = () => session.files?.filesBlockingText() ?? false
         ui.clipboardSender = () => clipboard.sendNow()
         const { username, domain } = signInParts(endpoint.credentials.username, endpoint.domain ?? spec.domain ?? '')
         const gateway = spec.gateway ? parseGateway(spec.gateway) : null
