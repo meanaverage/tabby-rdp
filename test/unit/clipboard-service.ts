@@ -925,3 +925,88 @@ test('FreeRDP text paste-to-all uses the short settling delay, not file acknowle
     t.mock.timers.tick(1)
     assert.equal(await result, true)
 })
+
+test('files copied here are pasted once the desktop has them: one paste for each offer, on that desktop, and a Ctrl held there stays held', { skip: process.platform === 'win32' }, async t => {
+    const root = fileURLToPath(new URL('../../', import.meta.url))
+    const rdp = await import(pathToFileURL(root + 'vendor/iron-remote-desktop-rdp.js').href)
+    await rdp.init('ERROR', fs.readFileSync(root + 'vendor/ironrdp_web_bg.wasm'))
+    const { FileTransfer } = require('../../dist/fileTransfer.js')
+    const replaced = { document: (globalThis as any).document, KeyboardEvent: (globalThis as any).KeyboardEvent }
+    t.after(() => Object.assign(globalThis, replaced))
+    ;(globalThis as any).document = { createElement: () => ({ className: '', textContent: '', title: '', append () { }, addEventListener () { }, remove () { } }) }
+    ;(globalThis as any).KeyboardEvent = class { constructor (readonly type: string, init: object) { Object.assign(this, init) } }
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'trd-paste-'))
+    t.after(() => { fs.rmSync(home, { recursive: true, force: true }); copied.splice(0) })
+    for (const name of ['a.txt', 'b.txt']) { fs.writeFileSync(path.join(home, name), name) }
+    const copy = (name: string) => { copied.splice(0, copied.length, path.join(home, name)) }
+
+    /** A desktop in front, with FileTransfer itself over a provider that says what it is offered. */
+    const open = () => {
+        const { svc } = service({ clipboard: 'both' })
+        const layer = { addEventListener () { }, removeEventListener () { }, contains: () => false, classList: { add () { }, remove () { }, toggle () { } }, appendChild () { } }
+        const sent: string[] = [], went: string[] = []
+        const session: any = { ...desktop('both'), visible: true, keysDown: new Map(), ui: {
+            sendClipboardData: async () => { sent.push('clipboard') }, ctrlV: () => sent.push('Ctrl+V'),
+            sendKeyboardEvent: (event: any) => sent.push(`${event.type} ${event.code}${event.ctrlKey ? ' with Ctrl' : ''}`),
+        } }
+        session.files = new FileTransfer(rdp, layer, (m: string) => session.log.push(m), () => ({ toRemote: true, fromRemote: true }))
+        t.after(() => { session.files.revoke(); session.files.dispose() })
+        const provider = session.files.provider
+        provider.uploadFiles = (entries: any[]) => { sent.push(`offered ${entries.map(entry => entry.name).join()}`); return { transferIds: new Map(), completion: new Promise(() => { }) } }
+        const pane = {}
+        svc.sessions.set(pane, session)
+        let inFront = true
+        svc.inView = () => inFront
+        svc.takeKeyboard = async () => { went.push('took the keyboard'); return true }
+        svc.selectPane = () => { went.push('changed the tab') }
+        return { svc, pane, session, sent, went, answer: async (ok = true) => { provider.emit('format-list-response', ok); await settle() }, leave: () => { inFront = false } }
+    }
+
+    // Pressed twice before the remote answers: offered once, pasted once. A press after that is the remote's own.
+    const twice = open()
+    copy('a.txt')
+    assert.equal(twice.svc.pasteClipboardFiles(twice.pane), true)
+    assert.equal(twice.svc.pasteClipboardFiles(twice.pane), true)
+    twice.svc.pasteToAll(twice.pane)
+    await settle()
+    assert.deepEqual(twice.sent, ['offered a.txt'], 'nothing is pasted before the remote has the files')
+    await twice.answer()
+    assert.deepEqual(twice.sent, ['offered a.txt', 'Ctrl+V'])
+    assert.equal(twice.svc.pasteClipboardFiles(twice.pane), false)
+    assert.deepEqual(twice.went, [])
+
+    // Other files copied before the answer: theirs is the only paste, for one desktop and for all.
+    for (const way of ['pasteClipboardFiles', 'pasteToAll']) {
+        const other = open()
+        copy('a.txt'); other.svc[way](other.pane)
+        copy('b.txt'); other.svc[way](other.pane)
+        await other.answer()
+        assert.deepEqual(other.sent, ['offered a.txt', 'offered b.txt', 'Ctrl+V'], way)
+        assert.match(other.session.log.join('\n'), /no Ctrl\+V: other files were offered meanwhile/)
+        assert.doesNotMatch(other.session.log.join('\n'), /refused/)
+    }
+
+    // Another tab was gone to: nothing is pasted, and the tab and the keyboard stay where they are.
+    const left = open()
+    copy('a.txt'); left.svc.pasteClipboardFiles(left.pane)
+    left.leave()
+    await left.answer()
+    assert.deepEqual([left.sent, left.went], [['offered a.txt'], []])
+    assert.match(left.session.log.join('\n'), /files copied here: no Ctrl\+V: the desktop stopped taking a paste/)
+
+    // Ctrl is still down there, as the person holds it (or ⌘, sent as Ctrl): only V goes, and Ctrl isn't let go of.
+    for (const way of ['pasteClipboardFiles', 'pasteToAll']) {
+        const held = open()
+        held.session.keysDown.set('ControlLeft', { code: 'ControlLeft' })
+        held.svc[way](held.pane)
+        await held.answer()
+        assert.deepEqual(held.sent, ['offered a.txt', 'keydown KeyV with Ctrl', 'keyup KeyV with Ctrl'], way)
+    }
+
+    // The remote refused them: no paste of what it had.
+    const refused = open()
+    refused.svc.pasteClipboardFiles(refused.pane)
+    await refused.answer(false)
+    assert.deepEqual(refused.sent, ['offered a.txt'])
+    assert.match(refused.session.log.join('\n'), /the remote refused the files/)
+})
