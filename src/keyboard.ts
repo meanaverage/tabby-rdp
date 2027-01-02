@@ -168,9 +168,10 @@ export class DesktopKeyboard {
         }
         const isMeta = event.code === 'MetaLeft' || event.code === 'MetaRight'
         const macShortcuts = process.platform === 'darwin' && this.desktop.settings().macShortcuts
-        // Paste with files copied here (Finder, …): offer them first, then paste once the remote has had a moment to
-        // take the new clipboard (else it pastes what it had). The whole Ctrl+V goes then, whenever ⌘ is let go.
-        const paste = event.code === 'KeyV' && !event.shiftKey && !event.altKey && (macShortcuts ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey)
+        // Paste with files copied here (Finder, …): offer them first, then paste once the remote has taken the new
+        // clipboard (else it pastes what it had). With Mac-style shortcuts both ⌘V and Ctrl+V paste: Ctrl+V is the
+        // remote's own way, and otherwise pasted the file's name.
+        const paste = event.code === 'KeyV' && !event.shiftKey && !event.altKey && (macShortcuts ? event.metaKey !== event.ctrlKey : event.ctrlKey && !event.metaKey)
         if (paste && event.type === 'keydown' && !event.repeat && this.desktop.isBroadcast(pane)) {
             // Typing into all desktops: what's copied here goes to all of them (only this one has it so far).
             this.metaAlone = false
