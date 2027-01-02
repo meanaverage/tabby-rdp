@@ -49,6 +49,15 @@ function pngSize (dataUrl: string): { width: number, height: number } | null {
 }
 
 /**
+ * Whether a bitmap's longest side can come from a pointer with the reported one: unchanged up to the cap, and at the cap
+ * above it. IronRDP cuts the fitted side down to whole pixels, so rounding can leave it one short (49 becomes 31).
+ */
+function fitsReportedSide (longest: number, original: number): boolean {
+    if (original > 65535) { return false }
+    return original <= MAX_CURSOR_SIZE ? longest === original : longest === MAX_CURSOR_SIZE || longest === MAX_CURSOR_SIZE - 1
+}
+
+/**
  * Rewrite an IronRDP PNG cursor for the remote scale; anything else is returned as it is. The result is the same on every
  * screen: a density gives the cursor a size in the page's own pixels, in which the desktop's picture is drawn as well.
  */
@@ -61,7 +70,7 @@ export function fitCursorStyle (style: string, { remoteScale, pictureScale = rem
     if (!size) { return style }
     const longest = Math.max(size.width, size.height)
     const original = Number(side)
-    if (side !== undefined && (original > 65535 || Math.min(original, MAX_CURSOR_SIZE) !== longest)) { return style }
+    if (side !== undefined && !fitsReportedSide(longest, original)) { return style }
     const reduction = side !== undefined ? original / longest
         : longest === MAX_CURSOR_SIZE ? Math.max(1, CAPPED_VISIBLE_RATIO * remoteScale) : 1
     const density = pictureScale / reduction

@@ -119,3 +119,17 @@ test('the reported cropped side distinguishes natural and reduced cursors at bot
         }
     }
 })
+
+test('a reduced cursor that rounding left one pixel under the cap keeps its reported size', () => {
+    const data = png(20, 31).replace(';base64', ';rdp-side=49;base64')
+    const style = `url("${data}") 6 6, default`
+    // 2 picture pixels to each of the page's, over the 49 / 31 the bitmap was reduced by.
+    assert.equal(fitCursorStyle(style, { remoteScale: 2, imageSet: true }), `image-set(url("${data}") 1.2653x) 5 5, default`)
+})
+
+test('a bitmap that cannot come from the reported side is left as it is', () => {
+    for (const [bitmap, side] of [[30, 49], [33, 49], [31, 32], [30, 31], [32, 31], [32, 65536]]) {
+        const style = `url("${png(18, bitmap).replace(';base64', `;rdp-side=${side};base64`)}") 6 6, default`
+        assert.equal(fitCursorStyle(style, { remoteScale: 2, imageSet: true }), style)
+    }
+})
