@@ -407,13 +407,13 @@ test('⌘V with copied folders that hold only links to outside them sends nothin
         c.provider.uploadFiles = () => { offered++; return { transferIds: new Map(), completion: new Promise(() => { }) } }
         electron.copied = [path.join(home, 'report')]
         // Taken (the keys don't go to the remote, which would paste what it had), with nothing to paste.
-        assert.equal(c.files.pasteClipboardFiles(), true)
+        assert.equal(c.files.pasteClipboardFiles(), 'failed')
         assert.equal(await c.files.offerAnswered(), false)
         assert.equal(offered, 0)
         assert.equal(c.shown.at(-1), 'Nothing to send\nLeft out: 1 link to outside the copied folder')
         // A folder with files besides goes, and says what was left out.
         fs.writeFileSync(path.join(home, 'report', 'notes.txt'), 'notes')
-        assert.equal(c.files.pasteClipboardFiles(), true)
+        assert.equal(c.files.pasteClipboardFiles(), 'offered')
         assert.equal(offered, 1)
         assert.equal(c.shown.at(-1), 'Pasting 1 file…\nLeft out: 1 link to outside the copied folder')
     } finally {
@@ -437,7 +437,7 @@ test('⌘V with copied files that are gone, links that lead nowhere, pipes or an
         for (const names of copies) {
             electron.copied = names.map(name => path.join(home, name))
             // Taken (the keys don't go to the remote, which would paste what it had), with nothing to paste.
-            assert.equal(c.files.pasteClipboardFiles(), true, names.join())
+            assert.equal(c.files.pasteClipboardFiles(), 'failed', names.join())
             assert.equal(await c.files.offerAnswered(), false, names.join())
             assert.equal(c.files.nothingOffered, true, names.join())
             assert.equal(c.shown.at(-1), 'Nothing to send', names.join())
@@ -446,7 +446,7 @@ test('⌘V with copied files that are gone, links that lead nowhere, pipes or an
         // A file that can go, among them, is sent as before.
         fs.writeFileSync(path.join(home, 'notes.txt'), 'notes')
         electron.copied = ['gone.txt', 'notes.txt'].map(name => path.join(home, name))
-        assert.equal(c.files.pasteClipboardFiles(), true)
+        assert.equal(c.files.pasteClipboardFiles(), 'offered')
         assert.equal(offered, 1)
         assert.equal(c.shown.at(-1), 'Pasting 1 file…')
     } finally {
@@ -464,7 +464,7 @@ test('⌘V with a copied file whose name is malformed (a bad address on the clip
         // Whichever format this system reads files from (Finder's, Files' or a URI list).
         electron.raw = { 'public.file-url': 'file:///%E0%A4%A', 'x-special/gnome-copied-files': 'copy\nfile:///%E0%A4%A', 'text/uri-list': 'file:///%E0%A4%A' }
         // Taken (the keys don't go to the remote, which would paste what it had), with the reason shown.
-        assert.equal(c.files.pasteClipboardFiles(), true)
+        assert.equal(c.files.pasteClipboardFiles(), 'failed')
         assert.equal(await c.files.offerAnswered(), false)
         assert.equal(c.files.nothingOffered, true)
         assert.match(c.shown.at(-1) ?? '', /^Couldn't read the copied files: /)
@@ -538,7 +538,7 @@ test('⌘V with copied folders that can\'t be read sends nothing, and pastes not
         c.provider.uploadFiles = () => { offered++; return { transferIds: new Map(), completion: new Promise(() => { }) } }
         electron.copied = [path.join(home, 'report')]
         // Taken (the keys don't go to the remote, which would paste what it had), with nothing to paste.
-        assert.equal(c.files.pasteClipboardFiles(), true)
+        assert.equal(c.files.pasteClipboardFiles(), 'failed')
         assert.equal(await c.files.offerAnswered(), false)
         assert.equal(offered, 0)
         assert.match(c.shown.at(-1) ?? '', /^Couldn't read the copied files: /)

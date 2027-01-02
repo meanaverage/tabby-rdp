@@ -1,0 +1,1244 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: meanaverage <18336095+meanaverage@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 21:00:12 -0800
+Subject: [PATCH] fix(web-client): serialize outbound clipboard offers and
+ match FormatListResponse
+
+Coordinate outbound FormatList announcements across automatic clipboard monitoring, empty clipboard withdrawals, manual clipboard sends, and file-list uploads on one connection.
+
+File offers wait behind any unanswered outbound announcement and coalesce while queued so a refusal of an earlier announcement cannot clear or fail a replacement upload, and an earlier acceptance cannot satisfy a replacement offer. Text announcements wait behind a live file offer and go straight to the wire otherwise so text-only use and text pasting after a missing answer are unchanged. Timed-out offers keep their wire slot reserved until answered or reset by MonitorReady.
+---
+ .../src/RdpFileTransferProvider.test.ts       | 122 ++++++-
+ .../src/RdpFileTransferProvider.ts            |  88 ++++-
+ .../src/interfaces/FileTransferProvider.ts    |  38 ++
+ web-client/iron-remote-desktop/src/main.ts    |   8 +-
+ .../src/services/clipboard.service.ts         |   7 +-
+ .../src/services/format-list-coordinator.ts   | 331 ++++++++++++++++++
+ .../services/formatListCoordination.test.ts   | 293 ++++++++++++++++
+ .../src/services/remote-desktop.service.ts    |  60 +++-
+ 8 files changed, 925 insertions(+), 22 deletions(-)
+ create mode 100644 web-client/iron-remote-desktop/src/services/format-list-coordinator.ts
+ create mode 100644 web-client/iron-remote-desktop/src/services/formatListCoordination.test.ts
+
+diff --git a/web-client/iron-remote-desktop-rdp/src/RdpFileTransferProvider.test.ts b/web-client/iron-remote-desktop-rdp/src/RdpFileTransferProvider.test.ts
+index a3e70457..9e9b1030 100644
+--- a/web-client/iron-remote-desktop-rdp/src/RdpFileTransferProvider.test.ts
++++ b/web-client/iron-remote-desktop-rdp/src/RdpFileTransferProvider.test.ts
+@@ -547,6 +547,8 @@ describe('RdpFileTransferProvider', () => {
+ 
+             const files = [new File([], 'empty.txt', { type: 'text/plain' })];
+             const { completion } = p.uploadFiles(files);
++            const exts = p.getBuilderExtensions() as unknown as Array<{ ident: string; value: (ok: boolean) => void }>;
++            exts.find((e) => e.ident === 'format_list_response_callback')!.value(true);
+ 
+             // Remote requests only the size (8 bytes) for the lone empty file.
+             // @ts-expect-error - private callback the WASM layer drives
+@@ -715,15 +717,16 @@ describe('RdpFileTransferProvider', () => {
+             }
+         });
+ 
+-        it('supersedes an in-flight upload when a new one starts (old completion resolves, new batch advertised)', async () => {
++        it('supersedes an in-flight upload when a new one starts (old completion resolves, new batch advertised after response)', async () => {
+             const { provider: p, session: s } = setupProvider();
+             const { completion: firstCompletion } = p.uploadFiles([
+                 new File(['data'], 'first.txt', { type: 'text/plain' }),
+             ]);
+             expect(p.isUploadInProgress()).toBe(true);
++            expect(s.invokeExtension).toHaveBeenCalledTimes(1);
+ 
+-            // A new paste arrives while the first is still advertised. The old completion resolves
+-            // cleanly and the new batch is advertised in its place.
++            // A new paste arrives while the first is still unanswered. The old completion resolves
++            // cleanly and the new batch waits for the first FormatListResponse before going on the wire.
+             s.invokeExtension.mockClear();
+             const { completion: secondCompletion } = p.uploadFiles([
+                 new File(['more'], 'second.txt', { type: 'text/plain' }),
+@@ -731,7 +734,11 @@ describe('RdpFileTransferProvider', () => {
+ 
+             await expect(firstCompletion).resolves.toBeUndefined();
+             expect(p.isUploadInProgress()).toBe(true); // now the second batch
+-            expect(s.invokeExtension).toHaveBeenCalledTimes(1); // a fresh initiateFileCopy
++            expect(s.invokeExtension).toHaveBeenCalledTimes(0);
++
++            const exts = p.getBuilderExtensions() as unknown as Array<{ ident: string; value: (ok: boolean) => void }>;
++            exts.find((e) => e.ident === 'format_list_response_callback')!.value(true);
++            expect(s.invokeExtension).toHaveBeenCalledTimes(1); // replacement initiateFileCopy flushed
+ 
+             p.dispose();
+             await expect(secondCompletion).rejects.toThrow('RdpFileTransferProvider disposed');
+@@ -837,6 +844,113 @@ describe('RdpFileTransferProvider', () => {
+             expect(eventHandler).toHaveBeenCalledWith(false);
+             expect(errorHandler).not.toHaveBeenCalled();
+         });
++
++        it('keeps a replacement upload alive when the earlier upload is refused', async () => {
++            const { provider: p, session: s } = setupProvider();
++            const errorHandler = vi.fn();
++            p.on('error', errorHandler);
++
++            const first = p.uploadFiles([new File(['a'], 'a.txt', { type: 'text/plain' })]);
++            const second = p.uploadFiles([new File(['b'], 'b.txt', { type: 'text/plain' })]);
++            await first.completion;
++
++            // Only the first offer should be on the wire until it is answered.
++            expect(s.invokeExtension).toHaveBeenCalledTimes(1);
++
++            // Refusal of the first offer must not fail the replacement upload, and must flush it.
++            fireFormatListResponse(p, false);
++            expect(p.isUploadInProgress()).toBe(true);
++            expect(errorHandler).not.toHaveBeenCalled();
++            expect(s.invokeExtension).toHaveBeenCalledTimes(2);
++
++            // Acceptance of the replacement keeps it active.
++            fireFormatListResponse(p, true);
++            expect(p.isUploadInProgress()).toBe(true);
++
++            p.dispose();
++            await expect(second.completion).rejects.toThrow('RdpFileTransferProvider disposed');
++        });
++
++        it('coalesces repeated replacement uploads before the earlier upload is answered', async () => {
++            const { provider: p, session: s } = setupProvider();
++
++            const first = p.uploadFiles([new File(['a'], 'a.txt', { type: 'text/plain' })]);
++            const firstOffer = p.getLastFileOffer()!;
++            const second = p.uploadFiles([new File(['b'], 'b.txt', { type: 'text/plain' })]);
++            const secondOffer = p.getLastFileOffer()!;
++            const third = p.uploadFiles([new File(['c'], 'c.txt', { type: 'text/plain' })]);
++            const thirdOffer = p.getLastFileOffer()!;
++
++            await first.completion;
++            await second.completion;
++            expect(await firstOffer.answered).toBe('superseded');
++            expect(await secondOffer.answered).toBe('superseded');
++            expect(s.invokeExtension).toHaveBeenCalledTimes(1);
++
++            fireFormatListResponse(p, true);
++            expect(s.invokeExtension).toHaveBeenCalledTimes(2);
++            const sentSecond = s.invokeExtension.mock.calls[1][0] as { value: Array<{ name: string }> };
++            expect(sentSecond.value.map((f) => f.name)).toEqual(['c.txt']);
++
++            fireFormatListResponse(p, true);
++            expect(await thirdOffer.answered).toBe('accepted');
++
++            p.dispose();
++            await expect(third.completion).rejects.toThrow('RdpFileTransferProvider disposed');
++        });
++
++        it('survives a refusal of a preceding clipboard announcement from a shared coordinator', async () => {
++            const { OutboundFormatListCoordinator } = await import(
++                '../../iron-remote-desktop/src/services/format-list-coordinator'
++            );
++            const coordinator = new OutboundFormatListCoordinator();
++            const { provider: p, session: s } = setupProvider();
++            p.setFormatListCoordinator(coordinator);
++            const errorHandler = vi.fn();
++            p.on('error', errorHandler);
++
++            // Simulate a focused component's automatic text announcement going on the wire first.
++            await coordinator.announceClipboard(async () => {}, false);
++
++            const upload = p.uploadFiles([new File(['x'], 'x.txt', { type: 'text/plain' })]);
++            const fileOffer = p.getLastFileOffer()!;
++            expect(s.invokeExtension).toHaveBeenCalledTimes(0);
++
++            // The text announcement is refused: the queued file upload must survive and flush now.
++            fireFormatListResponse(p, false);
++            expect(p.isUploadInProgress()).toBe(true);
++            expect(errorHandler).not.toHaveBeenCalled();
++            expect(s.invokeExtension).toHaveBeenCalledTimes(1);
++
++            // Answering the file upload settles it with its own outcome.
++            fireFormatListResponse(p, true);
++            expect(await fileOffer.answered).toBe('accepted');
++
++            p.dispose();
++            await expect(upload.completion).rejects.toThrow('RdpFileTransferProvider disposed');
++        });
++
++        it('does not flush a queued upload that was cancelled before the earlier answer arrives', async () => {
++            const { provider: p, session: s } = setupProvider();
++            const first = p.uploadFiles([new File(['a'], 'a.txt', { type: 'text/plain' })]);
++            const second = p.uploadFiles([new File(['b'], 'b.txt', { type: 'text/plain' })]);
++            await first.completion;
++            expect(s.invokeExtension).toHaveBeenCalledTimes(1);
++
++            // A remote copy interrupts the queued second upload before the first is answered.
++            const exts = p.getBuilderExtensions() as unknown as Array<{
++                ident: string;
++                value: (...args: unknown[]) => void;
++            }>;
++            exts.find((e) => e.ident === 'files_available_callback')!.value([{ name: 'remote.txt', size: 1 }], 7);
++            await expect(second.completion).rejects.toThrow(/remote clipboard changed/i);
++
++            // When the first upload's response later arrives, the cancelled second upload must not go on the wire.
++            fireFormatListResponse(p, true);
++            expect(s.invokeExtension).toHaveBeenCalledTimes(1);
++
++            p.dispose();
++        });
+     });
+ 
+     describe('sanitizeFileName', () => {
+diff --git a/web-client/iron-remote-desktop-rdp/src/RdpFileTransferProvider.ts b/web-client/iron-remote-desktop-rdp/src/RdpFileTransferProvider.ts
+index 6a08162f..9b4b6d39 100644
+--- a/web-client/iron-remote-desktop-rdp/src/RdpFileTransferProvider.ts
++++ b/web-client/iron-remote-desktop-rdp/src/RdpFileTransferProvider.ts
+@@ -16,6 +16,11 @@ import {
+ import type { FileStorageBackend, FileWriteHandle } from './storage';
+ import { detectStorageBackend } from './storage';
+ import type { StorageBackendPreference } from './storage';
++import type {
++    FormatListCoordinator,
++    FormatListOffer,
++} from '../../iron-remote-desktop/src/interfaces/FileTransferProvider';
++import { OutboundFormatListCoordinator } from '../../iron-remote-desktop/src/services/format-list-coordinator';
+ 
+ /**
+  * Minimal session interface for extension-based file transfer.
+@@ -198,6 +203,8 @@ interface UploadState {
+      *  Skips onUploadStarted/onUploadFinished lifecycle callbacks since the
+      *  original upload already completed and monitoring is in the right state. */
+     isRePaste?: boolean;
++    /** Coordinator offer handle for cancelling this batch if torn down while queued. */
++    offer?: FormatListOffer;
+ }
+ 
+ type EventHandler<T extends unknown[]> = (...args: T) => void;
+@@ -356,6 +363,9 @@ export class RdpFileTransferProvider {
+     private clipDataId?: number;
+     private nextStreamId: number = 1;
+     private disposed: boolean = false;
++    private readonly defaultFormatListCoordinator = new OutboundFormatListCoordinator();
++    private formatListCoordinator: FormatListCoordinator = this.defaultFormatListCoordinator;
++    private lastFileOffer: FormatListOffer | null = null;
+ 
+     constructor(options?: RdpFileTransferProviderOptions) {
+         this.chunkSize = options?.chunkSize ?? 65536; // Default: 64KB
+@@ -394,6 +404,34 @@ export class RdpFileTransferProvider {
+         this.session = session;
+     }
+ 
++    /**
++     * Attach the connection's shared outbound FormatList coordinator.
++     * Passing `null` detaches it and falls back to this provider's own coordinator.
++     */
++    setFormatListCoordinator(coordinator: FormatListCoordinator | null): void {
++        if (coordinator === null) {
++            this.defaultFormatListCoordinator.reset();
++            this.formatListCoordinator = this.defaultFormatListCoordinator;
++        } else {
++            this.formatListCoordinator = coordinator;
++        }
++    }
++
++    /** Returns the outbound FormatList coordinator currently attached to this provider. */
++    getFormatListCoordinator(): FormatListCoordinator {
++        return this.formatListCoordinator;
++    }
++
++    /** Returns the coordinator offer handle registered by the most recent uploadFiles() call. */
++    getLastFileOffer(): FormatListOffer | null {
++        return this.lastFileOffer;
++    }
++
++    /** Resume clipboard monitoring if currently suppressed by an upload paste window. */
++    resumeMonitoring(): void {
++        this.resumeUploadMonitoring();
++    }
++
+     private ensureSession(): ExtensionSession {
+         if (this.session === undefined) {
+             throw new Error('RdpFileTransferProvider: Session not available. Ensure connect() has been called.');
+@@ -461,7 +499,26 @@ export class RdpFileTransferProvider {
+     }
+ 
+     private sendInitiateFileCopy(files: FileInfo[]): void {
+-        this.ensureSession().invokeExtension(initiateFileCopy(files));
++        const session = this.ensureSession();
++        const state = this.uploadState;
++        const offer = this.formatListCoordinator.announceFiles(
++            () => {
++                if (this.session !== session) {
++                    throw new Error('RdpFileTransferProvider: Session changed before file upload could be sent.');
++                }
++                session.invokeExtension(initiateFileCopy(files));
++            },
++            state,
++            (error) => {
++                if (state !== undefined && this.uploadState === state) {
++                    this.failPendingUpload('Failed to initiate file upload', error);
++                }
++            },
++        );
++        this.lastFileOffer = offer;
++        if (state !== undefined) {
++            state.offer = offer;
++        }
+     }
+ 
+     /**
+@@ -777,12 +834,14 @@ export class RdpFileTransferProvider {
+             this.suppressUploadMonitoring();
+ 
+             // Initiate file copy (broadcasts file list to remote)
++            this.lastFileOffer = null;
+             try {
+                 this.sendInitiateFileCopy(fileInfos);
+                 this.emit('upload-batch-started', transferIds, dropped);
+             } catch (error) {
+                 // Immediate failure: resume monitoring now and clear state so the
+                 // next upload is not blocked.
++                this.lastFileOffer = null;
+                 this.uploadState = undefined;
+                 this.resumeUploadMonitoring();
+                 const err: FileTransferError = {
+@@ -943,7 +1002,7 @@ export class RdpFileTransferProvider {
+      * paste is never pulled, so `uploadState` is released instead of lingering and
+      * throwing "Upload already in progress" on every later upload.
+      */
+-    private failPendingUpload(message: string): void {
++    private failPendingUpload(message: string, cause?: unknown): void {
+         this.clearPasteAckWatchdog();
+         this.clearUploadInactivityWatchdog();
+         this.resumeUploadMonitoring();
+@@ -951,13 +1010,16 @@ export class RdpFileTransferProvider {
+         if (state === undefined) {
+             return;
+         }
++        state.offer?.cancelIfUnsent();
+         this.abortInFlightReads(state);
+ 
+-        const err: FileTransferError = { message, direction: 'upload' };
++        const err: FileTransferError = cause !== undefined
++            ? { message, direction: 'upload', cause }
++            : { message, direction: 'upload' };
+         this.emit('error', err);
+         const { reject } = state;
+         this.uploadState = undefined;
+-        reject(new Error(message));
++        reject(cause !== undefined ? new Error(message, { cause }) : new Error(message));
+     }
+ 
+     /**
+@@ -973,6 +1035,7 @@ export class RdpFileTransferProvider {
+         if (state === undefined) {
+             return;
+         }
++        state.offer?.cancelIfUnsent();
+         this.abortInFlightReads(state);
+         const { resolve } = state;
+         this.uploadState = undefined;
+@@ -1286,11 +1349,16 @@ export class RdpFileTransferProvider {
+ 
+         // Clean up active FileReaders, clear timeouts, and reject upload promise
+         if (this.uploadState !== undefined) {
++            this.uploadState.offer?.cancelIfUnsent();
+             this.abortInFlightReads(this.uploadState);
+             this.uploadState.reject(new Error('RdpFileTransferProvider disposed'));
+         }
+         this.uploadState = undefined;
+         this.retainedFiles = undefined;
++        this.lastFileOffer = null;
++        if (this.formatListCoordinator === this.defaultFormatListCoordinator) {
++            this.defaultFormatListCoordinator.reset();
++        }
+ 
+         // Clear available files and lock reference
+         this.availableFiles = [];
+@@ -1912,9 +1980,17 @@ export class RdpFileTransferProvider {
+      * transfer are left alone.
+      */
+     private handleFormatListResponse(ok: boolean): void {
++        const answered = this.formatListCoordinator.handleFormatListResponse(ok);
+         this.emit('format-list-response', ok);
+-        if (!ok && this.pasteAckTimeout !== undefined) {
+-            this.failPendingUpload('The remote rejected the file list, so the paste was not accepted');
++        if (!ok && this.pasteAckTimeout !== undefined && this.uploadState !== undefined) {
++            if (answered === null || (answered.kind === 'files' && answered.owner === this.uploadState)) {
++                if (answered?.alreadySettled) {
++                    this.supersedeUpload();
++                    this.resumeUploadMonitoring();
++                } else {
++                    this.failPendingUpload('The remote rejected the file list, so the paste was not accepted');
++                }
++            }
+         }
+     }
+ 
+diff --git a/web-client/iron-remote-desktop/src/interfaces/FileTransferProvider.ts b/web-client/iron-remote-desktop/src/interfaces/FileTransferProvider.ts
+index 95a3338a..e6138dc7 100644
+--- a/web-client/iron-remote-desktop/src/interfaces/FileTransferProvider.ts
++++ b/web-client/iron-remote-desktop/src/interfaces/FileTransferProvider.ts
+@@ -1,6 +1,41 @@
+ import type { Extension } from './Extension';
+ import type { Session } from './Session';
+ 
++export type FormatListOutcome = 'accepted' | 'refused' | 'superseded' | 'failed';
++
++export interface FormatListOffer {
++    readonly id: number;
++    readonly kind: 'clipboard' | 'files';
++    readonly answered: Promise<FormatListOutcome>;
++    /** Marks that the caller stopped waiting for this offer while keeping its wire slot reserved. */
++    markTimedOut(): void;
++    /** Cancels this offer if it is still queued and has not been sent on the wire yet. */
++    cancelIfUnsent(): void;
++}
++
++export interface FormatListResponseMatch {
++    readonly id: number;
++    readonly kind: 'clipboard' | 'files';
++    readonly owner?: unknown;
++    /** True when the matched offer had already been superseded or timed out before this response arrived. */
++    readonly alreadySettled: boolean;
++}
++
++export interface FormatListCoordinator {
++    /** Submit a file-list announcement through the connection's serialized outbound boundary. */
++    announceFiles(send: () => void, owner?: unknown, onSendFailure?: (error: unknown) => void): FormatListOffer;
++    /** Deliver an incoming FormatListResponse; returns metadata for the offer it answered, or null if unmatched. */
++    handleFormatListResponse(ok: boolean): FormatListResponseMatch | null;
++    /** Whether all outbound announcements on the wire have been answered in sync. */
++    isSynchronized(): boolean;
++    /** Subscribe to transitions back to synchronized state. Returns an unsubscribe function. */
++    onSynchronized(listener: () => void): () => void;
++    /** Subscribe to any new outbound announcement (text, empty or files). Returns an unsubscribe function. */
++    onAnnouncement(listener: (kind: 'clipboard' | 'files', id: number) => void): () => void;
++    /** Returns and clears the offer registered by the most recent manual sendClipboardData() call, if any. */
++    takeLastManualClipboardOffer(): FormatListOffer | null;
++}
++
+ /**
+  * Protocol-agnostic interface for file transfer providers.
+  *
+@@ -21,6 +56,9 @@ export interface FileTransferProvider {
+     /** Called when an upload ends or is abandoned. */
+     onUploadFinished?: () => void;
+ 
++    /** Attaches the connection's shared outbound FormatList coordinator. */
++    setFormatListCoordinator?(coordinator: FormatListCoordinator | null): void;
++
+     /** Clean up resources. */
+     dispose(): void;
+ }
+diff --git a/web-client/iron-remote-desktop/src/main.ts b/web-client/iron-remote-desktop/src/main.ts
+index 1a82d57a..1987d37d 100644
+--- a/web-client/iron-remote-desktop/src/main.ts
++++ b/web-client/iron-remote-desktop/src/main.ts
+@@ -11,7 +11,13 @@ export type { Session } from './interfaces/Session';
+ export type { SessionBuilder } from './interfaces/SessionBuilder';
+ export type { DesktopSize } from './interfaces/DesktopSize';
+ export type { UserInteraction } from './interfaces/UserInteraction';
+-export type { FileTransferProvider } from './interfaces/FileTransferProvider';
++export type {
++    FileTransferProvider,
++    FormatListCoordinator,
++    FormatListOffer,
++    FormatListOutcome,
++    FormatListResponseMatch,
++} from './interfaces/FileTransferProvider';
+ export type { CredentialsRequirement } from './interfaces/CredentialsRequirement';
+ export { Config } from './services/Config';
+ export { ConfigBuilder } from './services/ConfigBuilder';
+diff --git a/web-client/iron-remote-desktop/src/services/clipboard.service.ts b/web-client/iron-remote-desktop/src/services/clipboard.service.ts
+index d5fc74f2..9069b202 100644
+--- a/web-client/iron-remote-desktop/src/services/clipboard.service.ts
++++ b/web-client/iron-remote-desktop/src/services/clipboard.service.ts
+@@ -448,10 +448,11 @@ export class ClipboardService {
+             throwIronError('The clipboard is paused or the session has ended.');
+         }
+ 
++        this.remoteDesktopService.clearLastManualClipboardOffer?.();
+         if (!clipboardData.isEmpty()) {
+             this.lastSentClipboardData = clipboardData;
+             this.offeredLatest = true;
+-            await this.remoteDesktopService.onClipboardChanged(clipboardData);
++            await this.remoteDesktopService.onClipboardChanged(clipboardData, true);
+         }
+     }
+ 
+@@ -565,6 +566,7 @@ export class ClipboardService {
+             if (this.disposed) {
+                 return;
+             }
++            this.remoteDesktopService.resetFormatListCoordination?.();
+             if (this.lastSentClipboardData && !this.paused) {
+                 this.offeredLatest = true;
+                 await this.remoteDesktopService.onClipboardChanged(this.lastSentClipboardData);
+@@ -782,10 +784,11 @@ export class ClipboardService {
+             throwIronError('The clipboard is paused or the session has ended.');
+         }
+ 
++        this.remoteDesktopService.clearLastManualClipboardOffer?.();
+         if (!clipboardData.isEmpty()) {
+             this.lastSentClipboardData = clipboardData;
+             this.offeredLatest = true;
+-            await this.remoteDesktopService.onClipboardChanged(clipboardData);
++            await this.remoteDesktopService.onClipboardChanged(clipboardData, true);
+         }
+     }
+ }
+diff --git a/web-client/iron-remote-desktop/src/services/format-list-coordinator.ts b/web-client/iron-remote-desktop/src/services/format-list-coordinator.ts
+new file mode 100644
+index 00000000..86b7a683
+--- /dev/null
++++ b/web-client/iron-remote-desktop/src/services/format-list-coordinator.ts
+@@ -0,0 +1,331 @@
++import type {
++    FormatListCoordinator,
++    FormatListOffer,
++    FormatListOutcome,
++    FormatListResponseMatch,
++} from '../interfaces/FileTransferProvider';
++
++const MAX_OUTSTANDING_OFFERS = 64;
++
++interface OutboundEntry {
++    readonly id: number;
++    readonly kind: 'clipboard' | 'files';
++    readonly owner?: unknown;
++    readonly send: () => Promise<void> | void;
++    readonly onSendFailure?: (error: unknown) => void;
++    readonly answered: Promise<FormatListOutcome>;
++    resolve: (outcome: FormatListOutcome) => void;
++    settled: boolean;
++    sent: boolean;
++    timedOut: boolean;
++}
++
++/**
++ * Coordinates outbound CLIPRDR FormatList announcements and their FormatListResponse
++ * replies across text/image clipboard updates and file-list offers on one connection.
++ *
++ * Rules:
++ * - File offers are serialized behind any unanswered outbound announcement and coalesce
++ *   while waiting so an earlier FormatListResponse::Fail cannot wipe a replacement file list
++ *   and an earlier acceptance cannot grant permission to a replacement.
++ * - Text/image announcements wait behind a live (non-timed-out) file offer, and go straight
++ *   to the wire otherwise so text-only use and text pasting after a missing answer are never
++ *   blocked.
++ * - Timing out cancels the caller's wait while keeping the offer's slot in `outstanding`,
++ *   marking the channel unsynchronized until outstanding answers drain or MonitorReady resets
++ *   the channel.
++ */
++export class OutboundFormatListCoordinator implements FormatListCoordinator {
++    private seq = 0;
++    private outstanding: OutboundEntry[] = [];
++    private queued: OutboundEntry | null = null;
++    private desynchronized = false;
++    private overflowed = false;
++    private lastManualClipboardOffer: FormatListOffer | null = null;
++    private readonly syncListeners = new Set<() => void>();
++    private readonly announcementListeners = new Set<(kind: 'clipboard' | 'files', id: number) => void>();
++
++    clearLastManualClipboardOffer(): void {
++        this.lastManualClipboardOffer = null;
++    }
++
++    takeLastManualClipboardOffer(): FormatListOffer | null {
++        const offer = this.lastManualClipboardOffer;
++        this.lastManualClipboardOffer = null;
++        return offer;
++    }
++
++    isSynchronized(): boolean {
++        return !this.desynchronized && !this.overflowed;
++    }
++
++    onSynchronized(listener: () => void): () => void {
++        this.syncListeners.add(listener);
++        return () => {
++            this.syncListeners.delete(listener);
++        };
++    }
++
++    onAnnouncement(listener: (kind: 'clipboard' | 'files', id: number) => void): () => void {
++        this.announcementListeners.add(listener);
++        return () => {
++            this.announcementListeners.delete(listener);
++        };
++    }
++
++    announceClipboard(send: () => Promise<void>, manual = false): Promise<void> {
++        const entry = this.createEntry('clipboard', send);
++        const handle = this.wrap(entry);
++        this.supersedePending();
++        this.notifyAnnouncement('clipboard', entry.id);
++        if (manual) {
++            this.lastManualClipboardOffer = handle;
++        }
++        if (this.hasLiveFileOffer()) {
++            this.queued = entry;
++            return Promise.resolve();
++        }
++        return this.dispatchAsync(entry, manual ? handle : null);
++    }
++
++    announceFiles(send: () => void, owner?: unknown, onSendFailure?: (error: unknown) => void): FormatListOffer {
++        const entry = this.createEntry('files', send, owner, onSendFailure);
++        const handle = this.wrap(entry);
++        this.supersedePending();
++        this.notifyAnnouncement('files', entry.id);
++        if (this.outstanding.length === 0) {
++            this.dispatchSync(entry);
++        } else {
++            this.queued = entry;
++        }
++        return handle;
++    }
++
++    handleFormatListResponse(ok: boolean): FormatListResponseMatch | null {
++        const answered = this.outstanding.shift();
++        if (!answered) {
++            return null;
++        }
++        const alreadySettled = answered.settled;
++        this.settle(answered, ok ? 'accepted' : 'refused');
++        if (this.outstanding.length === 0) {
++            if (this.desynchronized && !this.overflowed) {
++                this.desynchronized = false;
++                this.notifySynchronized();
++            }
++            this.flushQueued();
++        }
++        return { id: answered.id, kind: answered.kind, owner: answered.owner, alreadySettled };
++    }
++
++    /**
++     * Called when MonitorReady (force clipboard update) starts a fresh clipboard sequence.
++     * Drops any stuck outstanding or queued offers; synchronization completes once the
++     * following initial FormatList is answered.
++     */
++    resetForResync(): void {
++        this.clearPendingEntries();
++        this.overflowed = false;
++        this.lastManualClipboardOffer = null;
++    }
++
++    /** Called on connect, shutdown, or dispose to clear all per-connection state. */
++    reset(): void {
++        this.clearPendingEntries();
++        this.overflowed = false;
++        this.desynchronized = false;
++        this.lastManualClipboardOffer = null;
++    }
++
++    private clearPendingEntries(): void {
++        for (const entry of this.outstanding.splice(0)) {
++            this.settle(entry, 'superseded');
++        }
++        if (this.queued) {
++            const queued = this.queued;
++            this.queued = null;
++            this.settle(queued, 'superseded');
++        }
++    }
++
++    private hasLiveFileOffer(): boolean {
++        return this.outstanding.some((entry) => entry.kind === 'files' && !entry.timedOut);
++    }
++
++    private createEntry(
++        kind: 'clipboard' | 'files',
++        send: () => Promise<void> | void,
++        owner?: unknown,
++        onSendFailure?: (error: unknown) => void,
++    ): OutboundEntry {
++        let resolve!: (outcome: FormatListOutcome) => void;
++        const answered = new Promise<FormatListOutcome>((r) => {
++            resolve = r;
++        });
++        return {
++            id: ++this.seq,
++            kind,
++            owner,
++            send,
++            onSendFailure,
++            answered,
++            resolve,
++            settled: false,
++            sent: false,
++            timedOut: false,
++        };
++    }
++
++    private wrap(entry: OutboundEntry): FormatListOffer {
++        return {
++            id: entry.id,
++            kind: entry.kind,
++            answered: entry.answered,
++            markTimedOut: () => this.markTimedOut(entry),
++            cancelIfUnsent: () => this.cancelIfUnsent(entry),
++        };
++    }
++
++    private cancelIfUnsent(entry: OutboundEntry): void {
++        if (this.queued === entry) {
++            this.queued = null;
++            this.settle(entry, 'superseded');
++        }
++    }
++
++    private settle(entry: OutboundEntry, outcome: FormatListOutcome): void {
++        if (entry.settled) {
++            return;
++        }
++        entry.settled = true;
++        entry.resolve(outcome);
++    }
++
++    private supersedePending(): void {
++        if (this.queued) {
++            const replaced = this.queued;
++            this.queued = null;
++            this.settle(replaced, 'superseded');
++        }
++        for (const entry of this.outstanding) {
++            this.settle(entry, 'superseded');
++        }
++    }
++
++    private markTimedOut(entry: OutboundEntry): void {
++        entry.timedOut = true;
++        this.desynchronized = true;
++        if (this.queued === entry) {
++            this.queued = null;
++            for (const pending of this.outstanding) {
++                pending.timedOut = true;
++            }
++            this.settle(entry, 'failed');
++            if (entry.kind === 'clipboard') {
++                void this.dispatchAsync(entry, null).catch((err) => {
++                    entry.onSendFailure?.(err);
++                });
++            }
++            return;
++        }
++        this.settle(entry, 'failed');
++        // Do not leave a waiting text announcement stalled behind a timed-out file offer.
++        if (this.queued?.kind === 'clipboard' && !this.hasLiveFileOffer()) {
++            const next = this.queued;
++            this.queued = null;
++            void this.dispatchAsync(next, null).catch((err) => {
++                next.onSendFailure?.(err);
++            });
++        }
++    }
++
++    private pushOutstanding(entry: OutboundEntry): void {
++        entry.sent = true;
++        if (this.outstanding.length >= MAX_OUTSTANDING_OFFERS) {
++            const dropped = this.outstanding.shift();
++            if (dropped) {
++                this.settle(dropped, 'superseded');
++            }
++            this.overflowed = true;
++            this.desynchronized = true;
++        }
++        this.outstanding.push(entry);
++    }
++
++    private removeFailedSend(entry: OutboundEntry, manualHandle: FormatListOffer | null): void {
++        const idx = this.outstanding.indexOf(entry);
++        if (idx >= 0) {
++            this.outstanding.splice(idx, 1);
++        }
++        if (manualHandle && this.lastManualClipboardOffer === manualHandle) {
++            this.lastManualClipboardOffer = null;
++        }
++        this.settle(entry, 'failed');
++        if (this.outstanding.length === 0) {
++            this.flushQueued();
++        }
++    }
++
++    private dispatchSync(entry: OutboundEntry): void {
++        this.pushOutstanding(entry);
++        try {
++            entry.send();
++        } catch (err) {
++            this.removeFailedSend(entry, null);
++            throw err;
++        }
++    }
++
++    private dispatchAsync(entry: OutboundEntry, manualHandle: FormatListOffer | null): Promise<void> {
++        this.pushOutstanding(entry);
++        try {
++            const result = entry.send();
++            return Promise.resolve(result).catch((err) => {
++                this.removeFailedSend(entry, manualHandle);
++                throw err;
++            });
++        } catch (err) {
++            this.removeFailedSend(entry, manualHandle);
++            return Promise.reject(err);
++        }
++    }
++
++    private flushQueued(): void {
++        while (this.outstanding.length === 0 && this.queued !== null) {
++            const next = this.queued;
++            this.queued = null;
++            if (next.kind === 'files') {
++                try {
++                    this.dispatchSync(next);
++                } catch (err) {
++                    next.onSendFailure?.(err);
++                }
++            } else {
++                void this.dispatchAsync(next, null).catch((err) => {
++                    next.onSendFailure?.(err);
++                });
++                return;
++            }
++        }
++    }
++
++    private notifySynchronized(): void {
++        for (const listener of [...this.syncListeners]) {
++            try {
++                listener();
++            } catch (err) {
++                console.error('Error in format-list synchronized listener:', err);
++            }
++        }
++    }
++
++    private notifyAnnouncement(kind: 'clipboard' | 'files', id: number): void {
++        for (const listener of [...this.announcementListeners]) {
++            try {
++                listener(kind, id);
++            } catch (err) {
++                console.error('Error in format-list announcement listener:', err);
++            }
++        }
++    }
++}
+diff --git a/web-client/iron-remote-desktop/src/services/formatListCoordination.test.ts b/web-client/iron-remote-desktop/src/services/formatListCoordination.test.ts
+new file mode 100644
+index 00000000..ae5e431b
+--- /dev/null
++++ b/web-client/iron-remote-desktop/src/services/formatListCoordination.test.ts
+@@ -0,0 +1,293 @@
++import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
++import { RemoteDesktopService } from './remote-desktop.service';
++import { ClipboardService } from './clipboard.service';
++import { OutboundFormatListCoordinator } from './format-list-coordinator';
++import type { RemoteDesktopModule } from '../interfaces/RemoteDesktopModule';
++import type { ClipboardData } from '../interfaces/ClipboardData';
++import type { FileTransferProvider, FormatListCoordinator } from '../interfaces/FileTransferProvider';
++import type { Session } from '../interfaces/Session';
++
++class FakeClipboardData {
++    text = '';
++    addText(_kind: string, text: string) {
++        this.text = text;
++    }
++    addBinary() {}
++    isEmpty() {
++        return this.text === '';
++    }
++}
++
++const fakeModule = { ClipboardData: FakeClipboardData } as unknown as RemoteDesktopModule;
++
++function createProvider(): FileTransferProvider & { coordinator: FormatListCoordinator | null } {
++    const provider: FileTransferProvider & { coordinator: FormatListCoordinator | null } = {
++        coordinator: null,
++        getBuilderExtensions: () => [],
++        setSession: vi.fn(),
++        setFormatListCoordinator(coordinator) {
++            this.coordinator = coordinator;
++        },
++        dispose: vi.fn(),
++    };
++    return provider;
++}
++
++describe('OutboundFormatListCoordinator and ClipboardService integration', () => {
++    let local: string;
++    let readError: Error | null;
++    let wire: string[];
++    let service: RemoteDesktopService;
++    let clipboard: ClipboardService;
++    let provider: FileTransferProvider & { coordinator: FormatListCoordinator | null };
++
++    function forceUpdate(): Promise<void> {
++        return (service as unknown as { onForceClipboardUpdate: () => Promise<void> }).onForceClipboardUpdate();
++    }
++
++    const turns = (n = 2) => vi.advanceTimersByTimeAsync(100 * n + 1);
++
++    beforeEach(async () => {
++        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
++        local = '';
++        readError = null;
++        wire = [];
++        vi.spyOn(document, 'hasFocus').mockImplementation(() => true);
++        vi.stubGlobal('isSecureContext', true);
++        vi.stubGlobal('navigator', {
++            ...navigator,
++            clipboard: {
++                read: vi.fn(async () => {
++                    if (readError) throw readError;
++                    return local === ''
++                        ? []
++                        : [{ types: ['text/plain'], getType: async () => ({ text: async () => local }) }];
++                }),
++                write: vi.fn(async () => {}),
++                readText: vi.fn(async () => local),
++                writeText: vi.fn(async () => {}),
++            },
++            permissions: { query: vi.fn(async () => ({ state: 'granted' })) },
++        });
++
++        service = new RemoteDesktopService(fakeModule);
++        provider = createProvider();
++        service.enableFileTransfer(provider);
++        service.session = {
++            onClipboardPaste: vi.fn(async (data: ClipboardData) => {
++                const text = (data as unknown as FakeClipboardData).text;
++                wire.push(text === '' ? 'clipboard:<empty>' : `clipboard:${text}`);
++            }),
++        } as unknown as Session;
++        clipboard = new ClipboardService(service, fakeModule);
++        await clipboard.initClipboard();
++        service.sessionStartedObservable.publish(null);
++    });
++
++    afterEach(() => {
++        clipboard.dispose();
++        vi.useRealTimers();
++        vi.restoreAllMocks();
++        vi.unstubAllGlobals();
++    });
++
++    it('serializes files behind a focused component automatic clipboard announcement', async () => {
++        const coordinator = provider.coordinator!;
++        local = 'hello';
++        await turns(1);
++        expect(wire).toEqual(['clipboard:hello']);
++
++        // Files arrive before the automatic text announcement is answered: they must wait.
++        const fileOffer = coordinator.announceFiles(() => wire.push('files:a.txt'), 'upload-a');
++        let fileOutcome: string | null = null;
++        void fileOffer.answered.then((o) => {
++            fileOutcome = o;
++        });
++        expect(wire).toEqual(['clipboard:hello']);
++
++        // Refusing the preceding text announcement does not reject or settle the file offer,
++        // and flushes the file offer onto the wire.
++        const firstAnswered = coordinator.handleFormatListResponse(false);
++        await Promise.resolve();
++        expect(firstAnswered?.kind).toBe('clipboard');
++        expect(fileOutcome).toBeNull();
++        expect(wire).toEqual(['clipboard:hello', 'files:a.txt']);
++
++        // Accepting the file offer settles it with its own answer.
++        coordinator.handleFormatListResponse(true);
++        expect(await fileOffer.answered).toBe('accepted');
++    });
++
++    it('serializes files behind onForceClipboardUpdate and setPaused empty announcements', async () => {
++        const coordinator = provider.coordinator!;
++
++        // Initial empty FormatList from MonitorReady (onForceClipboardUpdate).
++        await forceUpdate();
++        expect(wire).toEqual(['clipboard:<empty>']);
++
++        const firstFiles = coordinator.announceFiles(() => wire.push('files:first'), 'u1');
++        expect(wire).toEqual(['clipboard:<empty>']);
++
++        // Answering the initial empty FormatList flushes the file offer without accepting it yet.
++        let settled = false;
++        void firstFiles.answered.then(() => {
++            settled = true;
++        });
++        coordinator.handleFormatListResponse(true);
++        await Promise.resolve();
++        expect(settled).toBe(false);
++        expect(wire).toEqual(['clipboard:<empty>', 'files:first']);
++
++        coordinator.handleFormatListResponse(true);
++        expect(await firstFiles.answered).toBe('accepted');
++
++        // Send text, then pause (which announces an empty clipboard), then queue files behind it.
++        local = 'note';
++        await clipboard.sendClipboardData();
++        coordinator.handleFormatListResponse(true);
++        await clipboard.setPaused(true);
++        expect(wire.slice(-2)).toEqual(['clipboard:note', 'clipboard:<empty>']);
++
++        const secondFiles = coordinator.announceFiles(() => wire.push('files:second'), 'u2');
++        expect(wire.at(-1)).toBe('clipboard:<empty>');
++
++        coordinator.handleFormatListResponse(false);
++        expect(wire.at(-1)).toBe('files:second');
++        coordinator.handleFormatListResponse(false);
++        expect(await secondFiles.answered).toBe('refused');
++    });
++
++    it('handles A accepted / B refused, A refused / B accepted, and coalescing A -> B -> C', async () => {
++        const coord = new OutboundFormatListCoordinator();
++        const sent: string[] = [];
++
++        // A accepted, B refused.
++        const a1 = coord.announceFiles(() => sent.push('A1'));
++        const b1 = coord.announceFiles(() => sent.push('B1'));
++        expect(await a1.answered).toBe('superseded');
++        expect(sent).toEqual(['A1']);
++        coord.handleFormatListResponse(true);
++        expect(sent).toEqual(['A1', 'B1']);
++        coord.handleFormatListResponse(false);
++        expect(await b1.answered).toBe('refused');
++
++        // A refused, B accepted.
++        const a2 = coord.announceFiles(() => sent.push('A2'));
++        const b2 = coord.announceFiles(() => sent.push('B2'));
++        expect(await a2.answered).toBe('superseded');
++        coord.handleFormatListResponse(false);
++        expect(sent).toEqual(['A1', 'B1', 'A2', 'B2']);
++        coord.handleFormatListResponse(true);
++        expect(await b2.answered).toBe('accepted');
++
++        // Coalescing A -> B -> C: B is never sent.
++        const a3 = coord.announceFiles(() => sent.push('A3'));
++        const b3 = coord.announceFiles(() => sent.push('B3'));
++        const c3 = coord.announceFiles(() => sent.push('C3'));
++        expect(await a3.answered).toBe('superseded');
++        expect(await b3.answered).toBe('superseded');
++        coord.handleFormatListResponse(true);
++        expect(sent).toEqual(['A1', 'B1', 'A2', 'B2', 'A3', 'C3']);
++        coord.handleFormatListResponse(true);
++        expect(await c3.answered).toBe('accepted');
++    });
++
++    it('keeps a timed-out slot reserved so a late acceptance cannot grant permission to B, and re-synchronizes when drained', async () => {
++        const coord = new OutboundFormatListCoordinator();
++        const sent: string[] = [];
++        let resynced = 0;
++        coord.onSynchronized(() => resynced++);
++
++        const a = coord.announceFiles(() => sent.push('A'));
++        a.markTimedOut();
++        expect(await a.answered).toBe('failed');
++        expect(coord.isSynchronized()).toBe(false);
++
++        const b = coord.announceFiles(() => sent.push('B'));
++        let bOutcome: string | null = null;
++        void b.answered.then((o) => {
++            bOutcome = o;
++        });
++        expect(sent).toEqual(['A']);
++
++        // Late acceptance of A must not grant permission to B; it drains A, re-synchronizes, and sends B.
++        coord.handleFormatListResponse(true);
++        await Promise.resolve();
++        expect(bOutcome).toBeNull();
++        expect(resynced).toBe(1);
++        expect(coord.isSynchronized()).toBe(true);
++        expect(sent).toEqual(['A', 'B']);
++
++        // B needs its own response.
++        coord.handleFormatListResponse(false);
++        expect(await b.answered).toBe('refused');
++    });
++
++    it('handles overlapping files and text, and leaves no queue entry when reading the clipboard fails', async () => {
++        const coordinator = provider.coordinator!;
++
++        // Failed clipboard read must neither send nor leave a manual offer waiting.
++        readError = new Error('clipboard locked');
++        await expect(clipboard.sendClipboardData()).rejects.toBeDefined();
++        expect(wire).toEqual([]);
++        expect(coordinator.takeLastManualClipboardOffer()).toBeNull();
++
++        // Files on wire, then manual text replaces it before files are answered.
++        readError = null;
++        local = 'replacement text';
++        const fileOffer = coordinator.announceFiles(() => wire.push('files:doc.pdf'), 'doc');
++        await clipboard.sendClipboardData();
++        const textOffer = coordinator.takeLastManualClipboardOffer();
++        expect(textOffer).not.toBeNull();
++        expect(await fileOffer.answered).toBe('superseded');
++        expect(wire).toEqual(['files:doc.pdf']);
++
++        // Answer for files flushes text, without accepting text yet.
++        let textOutcome: string | null = null;
++        void textOffer!.answered.then((o) => {
++            textOutcome = o;
++        });
++        coordinator.handleFormatListResponse(true);
++        await Promise.resolve();
++        expect(textOutcome).toBeNull();
++        expect(wire).toEqual(['files:doc.pdf', 'clipboard:replacement text']);
++
++        // Answer for text resolves textOffer.
++        coordinator.handleFormatListResponse(true);
++        expect(await textOffer!.answered).toBe('accepted');
++    });
++
++    it('keeps text going immediately when no live file offer is in flight and after a file timeout', async () => {
++        const coordinator = provider.coordinator!;
++
++        // Back-to-back text copies with no FormatListResponse at all go straight to the wire.
++        local = 'one';
++        await clipboard.sendClipboardData();
++        local = 'two';
++        await clipboard.sendClipboardData();
++        expect(wire).toEqual(['clipboard:one', 'clipboard:two']);
++
++        // After MonitorReady resets the channel, a file offer times out without an answer.
++        await forceUpdate();
++        coordinator.handleFormatListResponse(true);
++        wire.length = 0;
++
++        const fileOffer = coordinator.announceFiles(() => wire.push('files:stuck.zip'));
++        fileOffer.markTimedOut();
++        expect(coordinator.isSynchronized()).toBe(false);
++
++        // Text still goes straight to the wire immediately after the file timeout.
++        local = 'still works';
++        await clipboard.sendClipboardData();
++        expect(wire).toEqual(['files:stuck.zip', 'clipboard:still works']);
++
++        // A later MonitorReady resets the stuck offers and re-synchronizes once its initial FormatList is answered.
++        let resynced = 0;
++        coordinator.onSynchronized(() => resynced++);
++        await forceUpdate();
++        expect(coordinator.isSynchronized()).toBe(false);
++        coordinator.handleFormatListResponse(true);
++        expect(coordinator.isSynchronized()).toBe(true);
++        expect(resynced).toBe(1);
++    });
++});
+diff --git a/web-client/iron-remote-desktop/src/services/remote-desktop.service.ts b/web-client/iron-remote-desktop/src/services/remote-desktop.service.ts
+index a49454c6..a2d82398 100644
+--- a/web-client/iron-remote-desktop/src/services/remote-desktop.service.ts
++++ b/web-client/iron-remote-desktop/src/services/remote-desktop.service.ts
+@@ -18,6 +18,7 @@ import type { Extension } from '../interfaces/Extension';
+ import { Observable } from '../lib/Observable';
+ import type { SessionTerminationInfo } from '../interfaces/SessionTerminationInfo';
+ import type { FileTransferProvider } from '../interfaces/FileTransferProvider';
++import { OutboundFormatListCoordinator } from './format-list-coordinator';
+ 
+ type OnRemoteClipboardChanged = (data: ClipboardData) => void;
+ type OnForceClipboardUpdate = () => void;
+@@ -36,6 +37,8 @@ export class RemoteDesktopService {
+     private onWarningCallback?: OnWarning;
+     private onClipboardRemoteUpdate?: OnClipboardRemoteUpdate;
+     private fileTransferProvider?: FileTransferProvider;
++    private readonly formatListCoordinator = new OutboundFormatListCoordinator();
++    private formatListCoordinated = false;
+     private cursorHasOverride: boolean = false;
+     private lastCursorStyle: string = 'default';
+     private enableClipboard: boolean = true;
+@@ -114,8 +117,13 @@ export class RemoteDesktopService {
+      * @returns The same provider, for chaining
+      */
+     enableFileTransfer(provider: FileTransferProvider): FileTransferProvider {
++        this.fileTransferProvider?.setFormatListCoordinator?.(null);
+         this.fileTransferProvider?.dispose();
+         this.fileTransferProvider = provider;
++        this.formatListCoordinated = typeof provider.setFormatListCoordinator === 'function';
++        if (this.formatListCoordinated) {
++            provider.setFormatListCoordinator!(this.formatListCoordinator);
++        }
+         this.enableClipboard = true;
+         return provider;
+     }
+@@ -155,6 +163,7 @@ export class RemoteDesktopService {
+         this.connectionGeneration++;
+         const session = this.session;
+         this.session = undefined;
++        this.formatListCoordinator.reset();
+         this.sessionEndedObservable.publish(null);
+         this.fileTransferProvider?.dispose();
+         session?.shutdown();
+@@ -185,6 +194,7 @@ export class RemoteDesktopService {
+         const previous = this.session;
+         if (previous) {
+             this.session = undefined;
++            this.formatListCoordinator.reset();
+             this.sessionEndedObservable.publish(null);
+             previous.shutdown();
+         }
+@@ -245,6 +255,7 @@ export class RemoteDesktopService {
+             throw new Error('The connection was replaced or closed.');
+         }
+         this.session = session;
++        this.formatListCoordinator.reset();
+         this.fileTransferProvider?.setSession(session);
+ 
+         this.resizeObservable.publish({
+@@ -261,6 +272,7 @@ export class RemoteDesktopService {
+             } finally {
+                 if (isCurrent()) {
+                     this.session = undefined;
++                    this.formatListCoordinator.reset();
+                     this.sessionEndedObservable.publish(null);
+                     this.setVisibility(false);
+                 }
+@@ -352,20 +364,50 @@ export class RemoteDesktopService {
+         this.session?.resize(width, height, scale, physicalWidth, physicalHeight);
+     }
+ 
++    clearLastManualClipboardOffer(): void {
++        this.formatListCoordinator.clearLastManualClipboardOffer();
++    }
++
++    resetFormatListCoordination(): void {
++        this.formatListCoordinator.resetForResync();
++    }
++
+     /// Triggered by the browser when local clipboard is updated. Clipboard backend should
+     /// cache the content and send it to the server when it is requested.
+-    onClipboardChanged(data: ClipboardData): Promise<void> {
+-        const onClipboardChangedPromise = async () => {
+-            await this.session?.onClipboardPaste(data);
+-        };
+-        return onClipboardChangedPromise();
++    onClipboardChanged(data: ClipboardData, manual = false): Promise<void> {
++        const session = this.session;
++        if (!session) {
++            if (manual) {
++                this.formatListCoordinator.clearLastManualClipboardOffer();
++            }
++            return Promise.resolve();
++        }
++        if (!this.formatListCoordinated) {
++            return session.onClipboardPaste(data);
++        }
++        return this.formatListCoordinator.announceClipboard(async () => {
++            if (this.session !== session) {
++                throw new Error('The clipboard session ended before the update could be sent.');
++            }
++            await session.onClipboardPaste(data);
++        }, manual);
+     }
+ 
+     onClipboardChangedEmpty(): Promise<void> {
+-        const onClipboardChangedPromise = async () => {
+-            await this.session?.onClipboardPaste(new this.module.ClipboardData());
+-        };
+-        return onClipboardChangedPromise();
++        const session = this.session;
++        if (!session) {
++            return Promise.resolve();
++        }
++        const empty = new this.module.ClipboardData();
++        if (!this.formatListCoordinated) {
++            return session.onClipboardPaste(empty);
++        }
++        return this.formatListCoordinator.announceClipboard(async () => {
++            if (this.session !== session) {
++                throw new Error('The clipboard session ended before the empty update could be sent.');
++            }
++            await session.onClipboardPaste(empty);
++        }, false);
+     }
+ 
+     setKeyboardUnicodeMode(use_unicode: boolean) {

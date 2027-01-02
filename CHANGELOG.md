@@ -13,6 +13,10 @@
 - Apply the first desktop resize even when the server is still opening the display channel.
 - Draw Retina pointers at their measured size, including those exactly 32 pixels across.
 - Keep graphics moving when an AVC444 frame contains an empty view ([#176](https://github.com/meanaverage/tabby-rdp/pull/176)).
+- Serialize outbound clipboard announcements and match `FormatListResponse` replies to the offer they answer, keeping replacement uploads alive across earlier refusals and preventing late or timed-out answers from triggering a paste for another offer. When an answer never arrives, automatic file pastes pause until the channel synchronizes again while pasting text continues.
+- Consume failed clipboard file offers (such as FreeRDP files at or above 4 GiB or synchronous initiation errors) without leaving queue entries, sending fallback text, or injecting a delayed paste.
+- Preserve held left or right Ctrl during injected paste chords in both adapters, reset tracked modifiers on blur or canvas exit, and avoid redundant announcements or stale pastes across repeated broadcasts, refusals, replacements and reconnections.
+- IronRDP: drop late remote clipboard `FormatDataResponse` answers belonging to replaced remote offers so stale text is not published and stale file lists are not paired with a newer clipboard lock ([#197](https://github.com/meanaverage/tabby-rdp/issues/197)).
 
 ## 0.7.0
 

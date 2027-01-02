@@ -121,11 +121,26 @@ export class FreeRDPView {
         if (!this.clipboardSender) { throw new Error('no clipboard channel') }
         this.clipboardSender()
     }
-    /** Paste to all: Ctrl+V in whatever window is active on the desktop. */
+    /** Sends Ctrl+V in whatever window is active on the desktop, preserving a Ctrl already held down. */
     ctrlV (): void {
         if (this.readOnly) { return }
-        const ctrl = { scan: SCANS.ControlLeft, text: '' }, v = { scan: SCANS.KeyV, text: '' }
-        this.key(ctrl, false); this.key(v, false); this.key(v, true); this.key(ctrl, true)
+        const v = { scan: SCANS.KeyV, text: '' }
+        if (this.pressed?.has('ControlLeft') || this.pressed?.has('ControlRight')) {
+            this.pressed.set('KeyV', v)
+            this.key(v, false)
+            this.pressed.delete('KeyV')
+            this.key(v, true)
+            return
+        }
+        const ctrl = { scan: SCANS.ControlLeft, text: '' }
+        this.pressed?.set('ControlLeft', ctrl)
+        this.key(ctrl, false)
+        this.pressed?.set('KeyV', v)
+        this.key(v, false)
+        this.pressed?.delete('KeyV')
+        this.key(v, true)
+        this.pressed?.delete('ControlLeft')
+        this.key(ctrl, true)
     }
     setKeyboardUnicodeMode (unicode: boolean): void { this.unicode = unicode }
     setScale (scale: number): void { this.scale = scale; this.fit() }
@@ -190,8 +205,9 @@ export class FreeRDPView {
     }
 
     private releaseKeys (): void {
-        for (const key of this.pressed.values()) { this.key(key, true) }
+        const held = [...this.pressed.values()]
         this.pressed.clear()
+        for (const key of held) { this.key(key, true) }
     }
 
     private releaseInput (): void { this.releaseKeys(); this.releaseButtons() }

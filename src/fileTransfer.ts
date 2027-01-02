@@ -57,6 +57,239 @@ export const MIN_COST = 64 * 1024
  */
 const READ_EXPIRES = 65 * 1000
 
+/** How long a paste waits for the remote's FormatListResponse before cancelling the automatic paste. */
+export const OFFER_WAIT = 3000
+
+/** Outcome of inspecting and handling clipboard files on a paste shortcut. */
+export type FilePasteOutcome = 'none' | 'waiting' | 'accepted' | 'offered' | 'failed'
+
+type FormatListOutcome = 'accepted' | 'refused' | 'superseded' | 'failed'
+type PasteRejectReason = 'refused' | 'superseded' | 'timeout' | 'failed'
+type FailedPasteReason = 'nothing' | 'desynchronized' | 'failed'
+
+interface FormatListOffer {
+    readonly id: number
+    readonly kind: 'clipboard' | 'files'
+    readonly answered: Promise<FormatListOutcome>
+    markTimedOut (): void
+    cancelIfUnsent (): void
+}
+
+interface FormatListResponseMatch {
+    readonly id: number
+    readonly kind: 'clipboard' | 'files'
+    readonly owner?: unknown
+    readonly alreadySettled: boolean
+}
+
+interface FormatListCoordinator {
+    announceFiles (send: () => void, owner?: unknown, onSendFailure?: (error: unknown) => void): FormatListOffer
+    handleFormatListResponse (ok: boolean): FormatListResponseMatch | null
+    isSynchronized (): boolean
+    onSynchronized (listener: () => void): () => void
+    onAnnouncement (listener: (kind: 'clipboard' | 'files', id: number) => void): () => void
+    takeLastManualClipboardOffer (): FormatListOffer | null
+}
+
+const MAX_OUTSTANDING_OFFERS = 64
+
+interface LocalEntry {
+    readonly id: number
+    readonly kind: 'clipboard' | 'files'
+    readonly owner?: unknown
+    readonly send?: () => void
+    readonly onSendFailure?: (error: unknown) => void
+    readonly answered: Promise<FormatListOutcome>
+    resolve: (outcome: FormatListOutcome) => void
+    settled: boolean
+    timedOut: boolean
+}
+
+/**
+ * Fallback outbound FormatList coordinator used when running against a bundled IronRDP provider that does not
+ * expose its own shared coordinator yet. Serializes file offers behind unanswered outbound announcements,
+ * coalesces queued replacements, keeps timed-out wire slots reserved, and protects replacement uploads from
+ * earlier refusals.
+ */
+class LocalFormatListCoordinator implements FormatListCoordinator {
+    private seq = 0
+    private outstanding: LocalEntry[] = []
+    private queued: LocalEntry | null = null
+    private desynchronized = false
+    private overflowed = false
+    private readonly syncListeners = new Set<() => void>()
+    private readonly announcementListeners = new Set<(kind: 'clipboard' | 'files', id: number) => void>()
+
+    isSynchronized (): boolean {
+        return !this.desynchronized && !this.overflowed
+    }
+
+    onSynchronized (listener: () => void): () => void {
+        this.syncListeners.add(listener)
+        return () => { this.syncListeners.delete(listener) }
+    }
+
+    onAnnouncement (listener: (kind: 'clipboard' | 'files', id: number) => void): () => void {
+        this.announcementListeners.add(listener)
+        return () => { this.announcementListeners.delete(listener) }
+    }
+
+    takeLastManualClipboardOffer (): FormatListOffer | null {
+        return null
+    }
+
+    registerSentClipboard (): FormatListOffer {
+        const entry = this.createEntry('clipboard')
+        this.supersedePending()
+        this.notifyAnnouncement('clipboard', entry.id)
+        this.pushOutstanding(entry)
+        return this.wrap(entry)
+    }
+
+    announceFiles (send: () => void, owner?: unknown, onSendFailure?: (error: unknown) => void): FormatListOffer {
+        const entry = this.createEntry('files', owner, send, onSendFailure)
+        this.supersedePending()
+        this.notifyAnnouncement('files', entry.id)
+        if (this.outstanding.length === 0) {
+            this.dispatchSync(entry)
+        } else {
+            this.queued = entry
+        }
+        return this.wrap(entry)
+    }
+
+    handleFormatListResponse (ok: boolean): FormatListResponseMatch | null {
+        const answered = this.outstanding.shift()
+        if (!answered) {
+            return null
+        }
+        const alreadySettled = answered.settled
+        this.settle(answered, ok ? 'accepted' : 'refused')
+        if (this.outstanding.length === 0) {
+            if (this.desynchronized && !this.overflowed) {
+                this.desynchronized = false
+                for (const listener of [...this.syncListeners]) {
+                    try { listener() } catch { }
+                }
+            }
+            this.flushQueued()
+        }
+        return { id: answered.id, kind: answered.kind, owner: answered.owner, alreadySettled }
+    }
+
+    reset (): void {
+        for (const entry of this.outstanding.splice(0)) {
+            this.settle(entry, 'superseded')
+        }
+        if (this.queued) {
+            const queued = this.queued
+            this.queued = null
+            this.settle(queued, 'superseded')
+        }
+        this.desynchronized = false
+        this.overflowed = false
+    }
+
+    private createEntry (kind: 'clipboard' | 'files', owner?: unknown, send?: () => void, onSendFailure?: (error: unknown) => void): LocalEntry {
+        let resolve!: (outcome: FormatListOutcome) => void
+        const answered = new Promise<FormatListOutcome>(r => { resolve = r })
+        return { id: ++this.seq, kind, owner, send, onSendFailure, answered, resolve, settled: false, timedOut: false }
+    }
+
+    private wrap (entry: LocalEntry): FormatListOffer {
+        return {
+            id: entry.id,
+            kind: entry.kind,
+            answered: entry.answered,
+            markTimedOut: () => this.markTimedOut(entry),
+            cancelIfUnsent: () => {
+                if (this.queued === entry) {
+                    this.queued = null
+                    this.settle(entry, 'superseded')
+                }
+            },
+        }
+    }
+
+    private settle (entry: LocalEntry, outcome: FormatListOutcome): void {
+        if (entry.settled) {
+            return
+        }
+        entry.settled = true
+        entry.resolve(outcome)
+    }
+
+    private supersedePending (): void {
+        if (this.queued) {
+            const replaced = this.queued
+            this.queued = null
+            this.settle(replaced, 'superseded')
+        }
+        for (const entry of this.outstanding) {
+            this.settle(entry, 'superseded')
+        }
+    }
+
+    private markTimedOut (entry: LocalEntry): void {
+        entry.timedOut = true
+        this.desynchronized = true
+        if (this.queued === entry) {
+            this.queued = null
+            for (const pending of this.outstanding) {
+                pending.timedOut = true
+            }
+        }
+        this.settle(entry, 'failed')
+    }
+
+    private pushOutstanding (entry: LocalEntry): void {
+        if (this.outstanding.length >= MAX_OUTSTANDING_OFFERS) {
+            const dropped = this.outstanding.shift()
+            if (dropped) {
+                this.settle(dropped, 'superseded')
+            }
+            this.overflowed = true
+            this.desynchronized = true
+        }
+        this.outstanding.push(entry)
+    }
+
+    private dispatchSync (entry: LocalEntry): void {
+        this.pushOutstanding(entry)
+        try {
+            entry.send?.()
+        } catch (err) {
+            const idx = this.outstanding.indexOf(entry)
+            if (idx >= 0) {
+                this.outstanding.splice(idx, 1)
+            }
+            this.settle(entry, 'failed')
+            if (this.outstanding.length === 0) {
+                this.flushQueued()
+            }
+            throw err
+        }
+    }
+
+    private flushQueued (): void {
+        while (this.outstanding.length === 0 && this.queued !== null) {
+            const next = this.queued
+            this.queued = null
+            try {
+                this.dispatchSync(next)
+            } catch (err) {
+                next.onSendFailure?.(err)
+            }
+        }
+    }
+
+    private notifyAnnouncement (kind: 'clipboard' | 'files', id: number): void {
+        for (const listener of [...this.announcementListeners]) {
+            try { listener(kind, id) } catch { }
+        }
+    }
+}
+
 /** A request of the remote's for what is on its clipboard from here (MS-RDPECLIP's File Contents Request). */
 interface ContentsRequest {
     streamId: number
@@ -508,15 +741,44 @@ export class FileTransfer {
     offered: RemoteFile[] = []
     /** Where the last save went (for tests and "Show in Finder"). */
     lastSaved: string[] = []
-    /** The copied files offered for a paste and not pasted yet (see pasteClipboardFiles). */
-    private pendingPaste: string | null = null
-    /** Resolves when the remote has taken in the files last offered (its Format List Response): true if it accepted them. */
-    private offerTaken: Promise<boolean> | null = null
+    /** The active copied-files paste offer, its state ('waiting' until accepted, then 'accepted' until done or invalidated). */
+    private activePaste: { key: string, offerId: number, state: 'waiting' | 'accepted' } | null = null
+    /** The most recent file offer tracked by send(), with its own cancellation trigger and completion state. */
+    private currentOffer: {
+        id: number
+        offer: FormatListOffer
+        cancel: (reason: PasteRejectReason) => void
+        aborted: Promise<FormatListOutcome>
+        pasting: boolean
+    } | null = null
+    /** Why a file offer failed to be accepted, keyed by offerId for accurate service logging. */
+    private readonly offerReasons = new Map<number, PasteRejectReason>()
+    /** Why the last pasteClipboardFiles() returned 'failed'. */
+    private failedPasteReason: FailedPasteReason = 'failed'
     /**
      * Whether the last ⌘V was taken with nothing offered for it (see pasteClipboardFiles), the remote not even asked:
      * offerAnswered's false then isn't the remote's.
      */
     nothingOffered = false
+    /** FreeRDP's generation-filtered file provider handles serialization in the helper and delivers only the latest generation. */
+    private readonly generationFiltered: boolean
+    /** Fallback coordinator when running against an IronRDP provider that does not expose a shared coordinator. */
+    private readonly localCoordinator: LocalFormatListCoordinator | null
+    /** Currently subscribed coordinator (may be attached by setUpClipboard() after construction) and its cleanup hooks. */
+    private subscribedCoordinator: FormatListCoordinator | null = null
+    private unsubscribeCoordinator: (() => void)[] = []
+    /** FreeRDP-only: single active generation-filtered offer and desync flag. */
+    private freeRDPSeq = 0
+    private freeRDPOffer: { id: number, resolve: (outcome: FormatListOutcome) => void, settled: boolean } | null = null
+    private freeRDPDesynchronized = false
+    /** Whether the user has already been notified once that automatic file pastes are paused pending resync. */
+    private desyncNotified = false
+    /** Re-entrancy guard between wrapped handleFormatListResponse and the 'format-list-response' listener. */
+    private handlingFormatListResponse = false
+    /** Offer created by wrapped sendInitiateFileCopy on the fallback localCoordinator path. */
+    private lastLocalFileOffer: FormatListOffer | null = null
+    /** Error thrown synchronously by sendInitiateFileCopy before any wire announcement went out. */
+    private lastInitError: unknown = undefined
     /** Whether the remote was refused files offered before the clipboard narrowed (said once: it asks for each part). */
     private refused = false
     /** The provider's own handling of the remote's requests for what is offered (see request). */
@@ -563,6 +825,93 @@ export class FileTransfer {
     constructor (rdp: any, private overlay: HTMLElement, private log: (msg: string) => void, private ways: () => ClipboardWays, private flow?: ServerFlow,
         private viewOnly: () => boolean = () => false) {
         this.provider = new rdp.RdpFileTransferProvider({ storageBackend: new DiskStorage() })
+        this.generationFiltered = !!this.provider.generationFiltered
+        this.localCoordinator = this.generationFiltered ? null : new LocalFormatListCoordinator()
+        // Intercept sendInitiateFileCopy to detect pre-announcement throws (which RdpFileTransferProvider.uploadFiles
+        // catches inside its Promise executor) and to run the fallback coordinator on older vendor bundles.
+        const origSendInitiate = this.provider.sendInitiateFileCopy?.bind(this.provider)
+        if (origSendInitiate) {
+            this.provider.sendInitiateFileCopy = (files: any[]) => {
+                if (!this.usesLocalCoordinator()) {
+                    try {
+                        origSendInitiate(files)
+                    } catch (err) {
+                        this.lastInitError = err
+                        throw err
+                    }
+                    return
+                }
+                const state = this.provider.uploadState
+                try {
+                    const offer = this.localCoordinator!.announceFiles(
+                        () => origSendInitiate(files),
+                        state,
+                        err => {
+                            if (state && this.provider.uploadState === state) {
+                                this.provider.failPendingUpload?.('Failed to initiate file upload')
+                                this.log(`files: upload: ${(err as any)?.message ?? err}`)
+                            }
+                        },
+                    )
+                    this.lastLocalFileOffer = offer
+                    if (state) {
+                        state._offer = offer
+                    }
+                } catch (err) {
+                    this.lastLocalFileOffer = null
+                    this.lastInitError = err
+                    throw err
+                }
+            }
+        }
+        // On older vendor bundles, cancel an unsent queued upload if torn down before the preceding answer arrives,
+        // and prevent an earlier upload's refusal from failing a replacement upload.
+        const origFailPending = this.provider.failPendingUpload?.bind(this.provider)
+        if (origFailPending) {
+            this.provider.failPendingUpload = (message: string) => {
+                this.provider.uploadState?._offer?.cancelIfUnsent?.()
+                origFailPending(message)
+            }
+        }
+        const origSupersede = this.provider.supersedeUpload?.bind(this.provider)
+        if (origSupersede) {
+            this.provider.supersedeUpload = () => {
+                this.provider.uploadState?._offer?.cancelIfUnsent?.()
+                origSupersede()
+            }
+        }
+        const origHandleResponse = this.provider.handleFormatListResponse?.bind(this.provider)
+        if (origHandleResponse) {
+            this.provider.handleFormatListResponse = (ok: boolean) => {
+                if (!this.usesLocalCoordinator()) {
+                    origHandleResponse(ok)
+                    return
+                }
+                this.handlingFormatListResponse = true
+                try {
+                    const answered = this.localCoordinator!.handleFormatListResponse(ok)
+                    if (!ok && answered && (answered.kind !== 'files' || answered.owner !== this.provider.uploadState || answered.alreadySettled)) {
+                        this.provider.emit?.('format-list-response', ok)
+                        if (answered.kind === 'files' && answered.owner === this.provider.uploadState && answered.alreadySettled) {
+                            this.provider.supersedeUpload?.()
+                            this.provider.resumeUploadMonitoring?.()
+                        }
+                        return
+                    }
+                    origHandleResponse(ok)
+                } finally {
+                    this.handlingFormatListResponse = false
+                }
+            }
+        }
+        this.provider.on('format-list-response', (ok: boolean) => {
+            if (this.generationFiltered) {
+                this.handleFreeRDPResponse(!!ok)
+            } else if (this.usesLocalCoordinator() && !this.handlingFormatListResponse) {
+                this.localCoordinator!.handleFormatListResponse(!!ok)
+            }
+        })
+        this.syncCoordinatorSubscription()
         // The FreeRDP adapter checks duplicate wire stream IDs before handing a request here.
         // Expire old reads first so its bookkeeping cannot refuse a reused stream forever.
         this.provider.beforeFileContentsRequest = () => this.expire()
@@ -673,7 +1022,8 @@ export class FileTransfer {
      * until it reconnects.
      */
     revoke (): void {
-        this.pendingPaste = null
+        this.activePaste = null
+        this.currentOffer?.cancel('superseded')
         this.waiting.splice(0).forEach(request => this.refuse(request))
         try {
             if (this.provider.isUploadInProgress?.()) {
@@ -682,6 +1032,141 @@ export class FileTransfer {
             this.provider.retainedFiles = undefined
         } catch (e: any) {
             this.log(`files: offered files not taken back: ${e?.message ?? e}`)
+        }
+    }
+
+    /** External shared coordinator exposed by an upgraded IronRDP provider, if present. */
+    private externalCoordinator (): FormatListCoordinator | null {
+        if (this.generationFiltered || typeof this.provider.getFormatListCoordinator !== 'function') {
+            return null
+        }
+        return this.provider.getFormatListCoordinator() ?? null
+    }
+
+    private usesLocalCoordinator (): boolean {
+        return !this.generationFiltered && this.externalCoordinator() === null && this.localCoordinator !== null
+    }
+
+    private activeCoordinator (): FormatListCoordinator | null {
+        return this.externalCoordinator() ?? this.localCoordinator
+    }
+
+    /**
+     * Subscribes to the active coordinator lazily because setUpClipboard() attaches the component's shared
+     * coordinator to the provider after FileTransfer is constructed.
+     */
+    private syncCoordinatorSubscription (): FormatListCoordinator | null {
+        const coordinator = this.activeCoordinator()
+        if (coordinator === this.subscribedCoordinator) {
+            return coordinator
+        }
+        this.unsubscribeCoordinator.splice(0).forEach(off => off())
+        this.subscribedCoordinator = coordinator
+        if (coordinator) {
+            this.unsubscribeCoordinator.push(
+                coordinator.onSynchronized(() => {
+                    this.desyncNotified = false
+                }),
+                coordinator.onAnnouncement((_kind, id) => {
+                    if (this.activePaste && this.activePaste.offerId !== id) {
+                        this.activePaste = null
+                    }
+                }),
+            )
+        }
+        return coordinator
+    }
+
+    /** Whether outbound clipboard FormatList responses are currently synchronized on this connection. */
+    isSynchronized (): boolean {
+        if (this.generationFiltered) {
+            return !this.freeRDPDesynchronized
+        }
+        const coordinator = this.syncCoordinatorSubscription()
+        return coordinator ? coordinator.isSynchronized() : true
+    }
+
+    /** Whether a live file upload should hold back FreeRDP's local text clipboard polling. */
+    filesBlockingText (): boolean {
+        return this.isSynchronized() && !!this.provider.isUploadInProgress?.()
+    }
+
+    /** Offer identifier for the most recent send(), used to look up why an offer was not accepted. */
+    currentOfferId (): number | undefined {
+        return this.currentOffer?.id
+    }
+
+    /** Why the specified offer was not accepted, if recorded. */
+    outcomeReason (offerId?: number): PasteRejectReason | undefined {
+        return offerId !== undefined ? this.offerReasons.get(offerId) : undefined
+    }
+
+    /** Why the last pasteClipboardFiles() returned 'failed'. */
+    lastPasteReason (): FailedPasteReason {
+        return this.failedPasteReason
+    }
+
+    private noteDesynchronized (): void {
+        if (this.desyncNotified) {
+            return
+        }
+        this.desyncNotified = true
+        const message = 'The remote desktop did not answer the clipboard offer. Automatic file pastes are paused until the clipboard synchronizes again; pasting text continues.'
+        this.log(`files: ${message}`)
+        this.toast(message)
+    }
+
+    private handleFreeRDPResponse (ok: boolean): void {
+        if (this.freeRDPDesynchronized) {
+            this.freeRDPDesynchronized = false
+            this.desyncNotified = false
+        }
+        const pending = this.freeRDPOffer
+        if (!pending) {
+            return
+        }
+        this.freeRDPOffer = null
+        if (!pending.settled) {
+            pending.settled = true
+            pending.resolve(ok ? 'accepted' : 'refused')
+        }
+    }
+
+    private createFreeRDPOffer (): FormatListOffer {
+        if (this.freeRDPOffer && !this.freeRDPOffer.settled) {
+            const previous = this.freeRDPOffer
+            this.freeRDPOffer = null
+            previous.settled = true
+            previous.resolve('superseded')
+        }
+        const id = ++this.freeRDPSeq
+        let resolve!: (outcome: FormatListOutcome) => void
+        const answered = new Promise<FormatListOutcome>(r => { resolve = r })
+        const entry = { id, resolve, settled: false }
+        this.freeRDPOffer = entry
+        return {
+            id,
+            kind: 'files',
+            answered,
+            markTimedOut: () => {
+                this.freeRDPDesynchronized = true
+                if (this.freeRDPOffer === entry) {
+                    this.freeRDPOffer = null
+                }
+                if (!entry.settled) {
+                    entry.settled = true
+                    entry.resolve('failed')
+                }
+            },
+            cancelIfUnsent: () => {
+                if (this.freeRDPOffer === entry) {
+                    this.freeRDPOffer = null
+                }
+                if (!entry.settled) {
+                    entry.settled = true
+                    entry.resolve('superseded')
+                }
+            },
         }
     }
 
@@ -935,16 +1420,19 @@ export class FileTransfer {
             return null
         }
         const note = leftOutNote(leftOut, cut)
+        const coordinator = this.syncCoordinatorSubscription()
+        const prevExternalOffer = !this.generationFiltered && typeof this.provider.getLastFileOffer === 'function'
+            ? this.provider.getLastFileOffer()
+            : null
+        this.lastLocalFileOffer = null
+        this.lastInitError = undefined
+        // A new offer replaces any earlier accepted paste and any earlier reads.
+        this.activePaste = null
+        this.currentOffer?.cancel('superseded')
+        this.currentOffer = null
+        let cancelOffer: ((reason: PasteRejectReason) => void) | null = null
         try {
-            // The remote answers the new clipboard before it can paste it; a paste sent sooner gets what it had.
             this.nothingOffered = false
-            this.offerTaken = new Promise<boolean>(resolve => {
-                const answered = (ok: boolean) => {
-                    this.provider.off('format-list-response', answered)
-                    resolve(!!ok)
-                }
-                this.provider.on('format-list-response', answered)
-            })
             // The new offer takes the last one's place, and its reads with it: requests still waiting were for those,
             // and so were those being read. Each gets an error, and what the provider answers for them after that is
             // dropped (see the constructor). A pasted file's part still being read from disk goes on being read, and
@@ -958,13 +1446,86 @@ export class FileTransfer {
             this.waiting.splice(0).forEach(request => this.fail(request.streamId))
             this.unanswered = false
             const upload = this.provider.uploadFiles(entries)
+            if (this.lastInitError !== undefined) {
+                // sendInitiateFileCopy threw before anything went on the wire (RdpFileTransferProvider already
+                // emitted 'error' and rejected completion). Leave no queue entry and swallow the rejection.
+                this.lastInitError = undefined
+                this.lastLocalFileOffer = null
+                upload?.completion?.catch(() => undefined)
+                return null
+            }
+            let offer: FormatListOffer
+            if (this.generationFiltered) {
+                offer = this.createFreeRDPOffer()
+            } else {
+                const externalOffer = typeof this.provider.getLastFileOffer === 'function' ? this.provider.getLastFileOffer() : null
+                if (externalOffer && externalOffer !== prevExternalOffer) {
+                    offer = externalOffer
+                } else if (this.lastLocalFileOffer) {
+                    offer = this.lastLocalFileOffer
+                } else if (coordinator) {
+                    // Mocked provider.uploadFiles() bypassed sendInitiateFileCopy: still register on the coordinator.
+                    offer = coordinator.announceFiles(() => { })
+                } else {
+                    offer = this.createFreeRDPOffer()
+                }
+            }
+            const offerId = offer.id
+            let cancelled = false
+            let resolveAborted!: (outcome: FormatListOutcome) => void
+            const aborted = new Promise<FormatListOutcome>(r => { resolveAborted = r })
+            cancelOffer = (reason: PasteRejectReason) => {
+                if (cancelled) {
+                    return
+                }
+                cancelled = true
+                offer.cancelIfUnsent()
+                if (!this.offerReasons.has(offerId)) {
+                    this.offerReasons.set(offerId, reason)
+                }
+                if (this.activePaste?.offerId === offerId) {
+                    this.activePaste = null
+                }
+                if (this.currentOffer?.id === offerId) {
+                    this.currentOffer = null
+                }
+                resolveAborted(reason === 'superseded' ? 'superseded' : 'failed')
+            }
+            this.currentOffer = { id: offerId, offer, cancel: cancelOffer, aborted, pasting }
+            offer.answered.then(outcome => {
+                if (outcome === 'accepted') {
+                    if (!cancelled && this.activePaste?.offerId === offerId) {
+                        this.activePaste.state = 'accepted'
+                    }
+                    return
+                }
+                if (!this.offerReasons.has(offerId)) {
+                    this.offerReasons.set(offerId, outcome === 'refused' ? 'refused' : outcome === 'superseded' ? 'superseded' : 'failed')
+                }
+                if (this.activePaste?.offerId === offerId) {
+                    this.activePaste = null
+                }
+            })
             this.log(`files: offered ${count} to the remote${pasting ? ' (copied here, pasted there)' : ''}`)
             this.toast(pasting ? `Pasting ${plural(count, 'file')}…${note}` : `${plural(count, 'file')} ready: paste on the remote desktop (⌘V) to copy ${count === 1 ? 'it' : 'them'} there`, [], 0)
+            const myCancel = cancelOffer
             return upload.completion.then(
-                () => { this.log('files: pasted on the remote'); this.toast(`Copied ${plural(count, 'file')} to the remote desktop${note}`) },
-                (e: any) => { this.log(`files: upload: ${e?.message ?? e}`); this.toast(`Copying to the remote desktop failed: ${e?.message ?? e}`) },
+                () => {
+                    if (!cancelled && !this.disposed) {
+                        this.log('files: pasted on the remote')
+                        this.toast(`Copied ${plural(count, 'file')} to the remote desktop${note}`)
+                    }
+                },
+                (e: any) => {
+                    myCancel('failed')
+                    if (!this.disposed && this.offerReasons.get(offerId) !== 'timeout') {
+                        this.log(`files: upload: ${e?.message ?? e}`)
+                        this.toast(`Copying to the remote desktop failed: ${e?.message ?? e}`)
+                    }
+                },
             )
         } catch (e: any) {
+            cancelOffer?.('failed')
             this.log(`files: not offered: ${e?.message ?? e}`)
             this.toast(`Couldn't offer the files: ${e?.message ?? e}`)
             return null
@@ -972,43 +1533,106 @@ export class FileTransfer {
     }
 
     /**
-     * Resolves once the remote has taken in the files just offered (true), or said no (false), or after `timeoutMs`
-     * without an answer (true: paste anyway), so that a paste sent then gets them.
+     * Resolves once the remote has accepted the files just offered (true), or refused / superseded / failed / timed
+     * out (false). A timeout cancels this paste while keeping the offer's wire slot reserved so a late acceptance
+     * cannot grant permission to a later offer, notifies once, resumes clipboard monitoring, and pauses automatic file
+     * pastes until the channel synchronizes again.
      */
-    offerAnswered (timeoutMs = 3000): Promise<boolean> {
-        const taken = this.offerTaken
-        return taken ? Promise.race([taken, new Promise<boolean>(resolve => setTimeout(() => resolve(true), timeoutMs))]) : Promise.resolve(true)
-    }
-
-    /**
-     * Resolves with the remote's next answer to a new clipboard (its Format List Response): true if it took it in,
-     * and after `timeoutMs` without one (paste anyway). Call it before sending the clipboard.
-     */
-    clipboardAnswered (timeoutMs = 3000): Promise<boolean> {
+    offerAnswered (timeoutMs = OFFER_WAIT): Promise<boolean> {
+        const entry = this.currentOffer
+        if (!entry) {
+            return Promise.resolve(false)
+        }
         return new Promise<boolean>(resolve => {
-            const answered = (ok: boolean) => {
+            let done = false
+            const finish = (ok: boolean) => {
+                if (done) {
+                    return
+                }
+                done = true
                 clearTimeout(timer)
-                this.provider.off('format-list-response', answered)
-                resolve(!!ok)
+                resolve(ok)
             }
-            const timer = setTimeout(() => answered(true), timeoutMs)
-            this.provider.on('format-list-response', answered)
+            const timer = setTimeout(() => {
+                if (done) {
+                    return
+                }
+                this.offerReasons.set(entry.id, 'timeout')
+                entry.offer.markTimedOut()
+                entry.cancel('timeout')
+                // Release upload monitoring suppression and disarm the 60s paste-ack watchdog so text clipboard
+                // sync resumes immediately without a delayed second failure toast.
+                this.provider.supersedeUpload?.()
+                if (typeof this.provider.resumeMonitoring === 'function') {
+                    this.provider.resumeMonitoring()
+                } else {
+                    this.provider.resumeUploadMonitoring?.()
+                }
+                this.noteDesynchronized()
+                finish(false)
+            }, timeoutMs)
+            Promise.race([entry.offer.answered, entry.aborted]).then(outcome => {
+                if (outcome === 'accepted') {
+                    finish(true)
+                } else {
+                    if (!this.offerReasons.has(entry.id)) {
+                        this.offerReasons.set(entry.id, outcome === 'refused' ? 'refused' : outcome === 'superseded' ? 'superseded' : 'failed')
+                    }
+                    finish(false)
+                }
+            })
         })
     }
 
     /**
-     * ⌘V (Ctrl+V) on the desktop with files copied here (Finder, Explorer, Files): offers them on the remote clipboard
-     * for that paste. True when it did, and the paste should wait a moment for the remote to see them; false when the
-     * clipboard holds no files, or these are already offered and not pasted yet, or this computer's clipboard doesn't
-     * go to the remote (then it isn't even read, and the keys paste what the remote has). Also true, with nothing
-     * offered and no paste (offerAnswered: false), when no file can go: the copied folders hold none that can (links
-     * left out, or past the walk's limits), or what was copied is gone, links that lead nowhere, pipes or folders with
-     * nothing in them; or they couldn't be read (a folder that can't be opened, or one found swapped for another while
-     * it was read): the keys would paste whatever the remote had instead.
+     * Resolves with the remote's answer to the text/image clipboard announcement just sent by sendClipboardData():
+     * true if accepted or timed out (pasting text continues), false if refused or superseded. Call after
+     * sendClipboardData() resolves so a failed clipboard read creates no answer to wait for.
      */
-    pasteClipboardFiles (): boolean {
+    clipboardAnswered (timeoutMs = OFFER_WAIT): Promise<boolean> {
+        const coordinator = this.syncCoordinatorSubscription()
+        let offer: FormatListOffer | null = null
+        if (coordinator) {
+            offer = coordinator.takeLastManualClipboardOffer()
+            if (!offer && this.usesLocalCoordinator()) {
+                offer = this.localCoordinator!.registerSentClipboard()
+            }
+        }
+        if (!offer) {
+            return Promise.resolve(true)
+        }
+        return new Promise<boolean>(resolve => {
+            let done = false
+            const finish = (ok: boolean) => {
+                if (done) {
+                    return
+                }
+                done = true
+                clearTimeout(timer)
+                resolve(ok)
+            }
+            const timer = setTimeout(() => {
+                offer!.markTimedOut()
+                finish(true)
+            }, timeoutMs)
+            offer!.answered.then(outcome => {
+                finish(outcome === 'accepted' || outcome === 'failed')
+            })
+        })
+    }
+
+    /**
+     * ⌘V (Ctrl+V) on the desktop with files copied here (Finder, Explorer, Files):
+     * - `'none'`: clipboard does not go to the remote, or holds no files (text/remote paste may proceed).
+     * - `'waiting'`: these exact files are already offered and awaiting FormatListResponse.
+     * - `'accepted'`: these exact files are already accepted and still active on the remote clipboard.
+     * - `'offered'`: files were newly announced; wait on offerAnswered() before sending Ctrl+V.
+     * - `'failed'`: clipboard held files (or reading failed) that could not be offered, or automatic file pastes are
+     *   paused pending resync; consume the paste so neither raw V nor broadcast text escapes.
+     */
+    pasteClipboardFiles (): FilePasteOutcome {
         if (!this.ways().toRemote) {
-            return false
+            return 'none'
         }
         let key: string
         let found: { entries: any[], leftOut: number, cut: boolean }
@@ -1017,20 +1641,28 @@ export class FileTransfer {
             // here.
             const paths = clipboardPaths()
             if (!paths.length) {
-                return false
+                return 'none'
             }
             key = paths.join('\n')
-            if (this.pendingPaste === key) {
-                return false
+            if (this.activePaste?.key === key) {
+                return this.activePaste.state
+            }
+            if (!this.isSynchronized()) {
+                this.noteDesynchronized()
+                this.currentOffer = null
+                this.nothingOffered = false
+                this.failedPasteReason = 'desynchronized'
+                return 'failed'
             }
             found = entriesFor(paths)
         } catch (e: any) {
             // Taken, with nothing to paste, as when nothing can go (below): the keys would paste what the remote had.
             this.log(`files: not sent: ${e?.message ?? e}`)
             this.toast(`Couldn't read the copied files: ${e?.message ?? e}`)
-            this.offerTaken = Promise.resolve(false)
+            this.currentOffer = null
             this.nothingOffered = true
-            return true
+            this.failedPasteReason = 'nothing'
+            return 'failed'
         }
         if (found.leftOut) {
             this.log(`files: left out ${plural(found.leftOut, 'link')} leading out of the copied folders`)
@@ -1044,17 +1676,25 @@ export class FileTransfer {
         if (!found.entries.some(e => !e.isDirectory)) {
             this.log('files: nothing to send')
             this.toast(`Nothing to send${leftOutNote(found.leftOut, found.cut)}`)
-            this.offerTaken = Promise.resolve(false)
+            this.currentOffer = null
             this.nothingOffered = true
-            return true
+            this.failedPasteReason = 'nothing'
+            return 'failed'
         }
         const done = this.send(found.entries, true, found.leftOut, found.cut)
-        if (!done) {
-            return false
+        if (!done || !this.currentOffer) {
+            this.nothingOffered = false
+            this.failedPasteReason = 'failed'
+            return 'failed'
         }
-        this.pendingPaste = key
-        done.finally(() => { if (this.pendingPaste === key) this.pendingPaste = null })
-        return true
+        const offerId = this.currentOffer.id
+        this.activePaste = { key, offerId, state: 'waiting' }
+        done.finally(() => {
+            if (this.activePaste?.offerId === offerId) {
+                this.activePaste = null
+            }
+        })
+        return 'offered'
     }
 
     /** Picks files on the Mac to send (not even asked for where they wouldn't go). */
@@ -1071,6 +1711,7 @@ export class FileTransfer {
      * only, where what the remote copies is dropped (files offered before it can still be saved: the user asks for it).
      */
     private offer (files: RemoteFile[]): void {
+        this.activePaste = null
         if (!files.length) {
             this.offered = []
             this.toastEl?.remove()
@@ -1169,6 +1810,12 @@ export class FileTransfer {
 
     dispose (): void {
         this.disposed = true
+        this.activePaste = null
+        this.currentOffer?.cancel('superseded')
+        this.currentOffer = null
+        this.localCoordinator?.reset()
+        this.unsubscribeCoordinator.splice(0).forEach(off => off())
+        this.subscribedCoordinator = null
         this.waiting = []
         this.dropReading()
         this.served.clear()

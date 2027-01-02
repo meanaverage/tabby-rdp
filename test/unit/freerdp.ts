@@ -266,6 +266,72 @@ test('synthetic Super shortcuts use physical down/up pairs even after the modifi
     assert.deepEqual(packets.map(p => [...Array(3)].map((_, i) => p.readUInt32BE(i * 4))), [[0, 0x15b, 0], [0, 0x13, 0], [0x8000, 0x15b, 0], [0x8000, 0x13, 0]])
 })
 
+test('FreeRDPView.ctrlV preserves held left or right Ctrl and resets modifier state on blur', () => {
+    const { FreeRDPView } = require('../../dist/freerdpView.js')
+    const makeView = () => {
+        const view = Object.create(FreeRDPView.prototype)
+        const packets: number[][] = []
+        Object.assign(view, {
+            visible: true, readOnly: false, buttons: 0, pointerId: null, pointerPosition: { x: 0, y: 0 },
+            unicode: true, pressed: new Map(),
+            native: { send: (type: string, data: Buffer) => {
+                if (type === 'K') packets.push([data.readUInt32BE(0), data.readUInt32BE(4), data.readUInt32BE(8)])
+            } },
+        })
+        const send = (type: string, code: string, key: string, mods: Partial<KeyboardEvent> = {}) =>
+            view.sendKeyboardEvent({ type, code, key, ctrlKey: false, altKey: false, metaKey: false, ...mods, preventDefault () {} })
+        return { view, packets, send }
+    }
+
+    // Held Left Ctrl (0x1d): ctrlV sends only KeyV (0x2f), keeping Left Ctrl down for Ctrl+A,
+    // then releasing Left Ctrl returns KeyA to plain Unicode 'a' (0x61).
+    for (const [code, scan] of [['ControlLeft', 0x1d], ['ControlRight', 0x11d]] as const) {
+        const { view, packets, send } = makeView()
+        send('keydown', code, 'Control', { ctrlKey: true })
+        view.ctrlV()
+        send('keydown', 'KeyA', 'a', { ctrlKey: true })
+        send('keyup', 'KeyA', 'a', { ctrlKey: true })
+        send('keyup', code, 'Control')
+        send('keydown', 'KeyA', 'a')
+        send('keyup', 'KeyA', 'a')
+        assert.deepEqual(packets, [
+            [0, scan, 0],
+            [0, 0x2f, 0], [0x8000, 0x2f, 0],
+            [0, 0x1e, 0], [0x8000, 0x1e, 0],
+            [0x8000, scan, 0],
+            [0, 0, 0x61], [0x8000, 0, 0x61],
+        ], code)
+    }
+
+    // Blur (releaseInput) clears held Ctrl so a following ctrlV sends the full chord (0x1d + 0x2f),
+    // and releaseKeys clears pressed before sending keyups so re-entrant release never double-releases.
+    const blurred = makeView()
+    blurred.send('keydown', 'ControlRight', 'Control', { ctrlKey: true })
+    blurred.view.releaseInput()
+    assert.equal(blurred.view.pressed.size, 0)
+    blurred.packets.length = 0
+    blurred.view.ctrlV()
+    assert.deepEqual(blurred.packets, [
+        [0, 0x1d, 0], [0, 0x2f, 0], [0x8000, 0x2f, 0], [0x8000, 0x1d, 0],
+    ])
+
+    // Re-entrant releaseKeys during keyup sends each release at most once.
+    const reentrant = makeView()
+    let reentered = false
+    const innerSend = reentrant.view.native.send
+    reentrant.view.native.send = (type: string, data: Buffer) => {
+        innerSend(type, data)
+        if (!reentered && type === 'K' && data.readUInt32BE(0) === 0x8000) {
+            reentered = true
+            reentrant.view.releaseKeys()
+        }
+    }
+    reentrant.send('keydown', 'ControlLeft', 'Control', { ctrlKey: true })
+    reentrant.packets.length = 0
+    reentrant.view.releaseKeys()
+    assert.deepEqual(reentrant.packets, [[0x8000, 0x1d, 0]])
+})
+
 test('pointer chords, cancellation and view only release every held remote mouse button', () => {
     const { FreeRDPView } = require('../../dist/freerdpView.js')
     const view = Object.create(FreeRDPView.prototype), flags: number[] = []

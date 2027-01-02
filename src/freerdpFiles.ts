@@ -72,6 +72,8 @@ export function freeRDPFileProvider (
     localOffer: () => void,
 ): any {
     return class extends Base {
+        /** FormatList responses are already serialized in the helper and filtered to the latest local generation. */
+        readonly generationFiltered = true
         private localGeneration = 0
         private remoteGeneration = 0
         private requests = new Map<number, number>()

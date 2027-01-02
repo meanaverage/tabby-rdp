@@ -202,7 +202,7 @@ test('⌘V on such a desktop doesn\'t look for files copied here: this computer\
         const c = transfer(ways)
         try {
             electron.reads = 0
-            assert.equal(c.files.pasteClipboardFiles(), false)
+            assert.equal(c.files.pasteClipboardFiles(), 'none')
             assert.equal(electron.reads, 0)
         } finally {
             c.files.dispose()
@@ -212,7 +212,7 @@ test('⌘V on such a desktop doesn\'t look for files copied here: this computer\
     const c = transfer(BOTH)
     try {
         electron.reads = 0
-        assert.equal(c.files.pasteClipboardFiles(), false)
+        assert.equal(c.files.pasteClipboardFiles(), 'none')
         assert.ok(electron.reads > 0)
     } finally {
         c.files.dispose()
