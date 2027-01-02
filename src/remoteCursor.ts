@@ -10,6 +10,9 @@ const URL_CURSOR = /^url\((?:(["']?)(data:image\/png(?:;rdp-side=(\d+))?;base64,
 /** IronRDP's `MAX_CURSOR_SIZE`: the longest side allowed after fitting. */
 const MAX_CURSOR_SIZE = 32
 
+/** The longest side of a pointer IronRDP decodes (a large pointer's, MS-RDPBCGR 2.2.9.1.1.4.11). */
+const MAX_POINTER_SIZE = 384
+
 /**
  * Longest visible side of typical Windows cursors relative to IronRDP's 32px cap: a 48x48 arrow at 150% has a 35px
  * visible side, the I-beam 38px, the hand 35px (average about 0.77 of 32). Capped cursors are displayed near this size.
@@ -49,12 +52,11 @@ function pngSize (dataUrl: string): { width: number, height: number } | null {
 }
 
 /**
- * Whether a bitmap's longest side can come from a pointer with the reported one: unchanged up to the cap, and at the cap
- * above it. IronRDP cuts the fitted side down to whole pixels, so rounding can leave it one short (49 becomes 31).
+ * The longest side IronRDP gives a pointer's bitmap, from the side it reports: its own up to the cap. Above it the side is
+ * scaled in floating point and cut to whole pixels, as here, which leaves some one short of the cap (49 becomes 31).
  */
-function fitsReportedSide (longest: number, original: number): boolean {
-    if (original > 65535) { return false }
-    return original <= MAX_CURSOR_SIZE ? longest === original : longest === MAX_CURSOR_SIZE || longest === MAX_CURSOR_SIZE - 1
+function fittedSide (original: number): number {
+    return original <= MAX_CURSOR_SIZE ? original : Math.trunc(original * (MAX_CURSOR_SIZE / original))
 }
 
 /**
@@ -70,7 +72,7 @@ export function fitCursorStyle (style: string, { remoteScale, pictureScale = rem
     if (!size) { return style }
     const longest = Math.max(size.width, size.height)
     const original = Number(side)
-    if (side !== undefined && !fitsReportedSide(longest, original)) { return style }
+    if (side !== undefined && (original > MAX_POINTER_SIZE || fittedSide(original) !== longest)) { return style }
     const reduction = side !== undefined ? original / longest
         : longest === MAX_CURSOR_SIZE ? Math.max(1, CAPPED_VISIBLE_RATIO * remoteScale) : 1
     const density = pictureScale / reduction

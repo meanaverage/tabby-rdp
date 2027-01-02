@@ -175,10 +175,10 @@ boundaries and recovery of budget after work completes.
 
 Each patch carries its own tests where IronRDP has a place for them (`ironrdp-testsuite-core`, the patched crate, the
 web packages' vitest suites), and CI runs them: the web component's on every change (`ci.yml`), the Rust crates' and
-the RDP package's when the series changes and before a release (`ironrdp.yml`), with `ironrdp-web`'s tests in
-WebAssembly and IronRDP's Node tests of what a connection sends. The 19 existing
+the RDP package's when the series changes and before a release (`ironrdp.yml`), with `ironrdp-web`'s `wasm_bindgen_test`
+cases in WebAssembly and IronRDP's Node tests of what a connection sends. The 19 existing
 `ironrdp-web` clipboard tests that call JavaScript are excluded by exact name on native Rust targets; their
-browser imports cannot run there. All native-compatible tests run, including upstream's drive-name,
+browser imports cannot run there, and as plain `#[test]` cases the WebAssembly run leaves them out as well. All native-compatible tests run, including upstream's drive-name,
 audio, DVC and licensing regressions.
 
 ## Patches absorbed by the web release

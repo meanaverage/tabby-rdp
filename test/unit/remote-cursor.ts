@@ -128,7 +128,7 @@ test('a reduced cursor that rounding left one pixel under the cap keeps its repo
 })
 
 test('a bitmap that cannot come from the reported side is left as it is', () => {
-    for (const [bitmap, side] of [[30, 49], [33, 49], [31, 32], [30, 31], [32, 31], [32, 65536]]) {
+    for (const [bitmap, side] of [[30, 49], [32, 49], [33, 49], [31, 33], [31, 32], [30, 31], [32, 31], [32, 385], [31, 389], [32, 65536]]) {
         const style = `url("${png(18, bitmap).replace(';base64', `;rdp-side=${side};base64`)}") 6 6, default`
         assert.equal(fitCursorStyle(style, { remoteScale: 2, imageSet: true }), style)
     }
