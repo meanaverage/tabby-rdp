@@ -28,16 +28,30 @@ Gateway transports, credential store and certificate/NLA prompts. Each FreeRDP a
 FreeRDP shares clipboard **text and files/folders** the ways the clipboard setting allows (both ways, only from the remote desktop, or
 off, which leaves the clipboard channel out); in view only, no clipboard goes either way. It does **not** yet implement pictures on the clipboard, audio
 playback/capture, shared folders, or Hyper-V VMConnect.
-The supplied FreeRDP 3.34.1 build uses bitmap decoding (and the graphics pipeline for GNOME), with optional H.264
-codecs disabled. Authentication uses NTLM on every platform. Windows SSPI and Kerberos are not provided; the earlier native Windows client could use SSPI. Domain-policy behavior remains unqualified. Hyper-V consoles that inherit the global client setting continue to use IronRDP.
+The supplied FreeRDP 3.35.1 build uses bitmap decoding (and the graphics pipeline for GNOME), with both of FreeRDP's
+H.264 settings off. It decodes no H.264. FreeRDP still advertises graphics capability version 10.1, with which a server may
+choose AVC444; such frames are refused. Authentication uses NTLM on every platform. Windows SSPI and Kerberos are not provided; the earlier native Windows client could use SSPI. Domain-policy behavior remains unqualified. Hyper-V consoles that inherit the global client setting continue to use IronRDP.
 
 This is FreeRDP's core compiled to WebAssembly with Tabby's adapter and canvas. It is not FreeRDP's separate SDL/browser
 client. The bracketed PAM username handling, TLS-only consent, caching options and opaque desktop pixels are shared
 with the earlier native integration. Synthetic tests cannot qualify a particular PAM appliance, MFA flow or policy.
 
+## Channels and codecs in 3.35.1
+
+Both builds include DRDYNVC for dynamic channels, DISP for resizing, RDPGFX for graphics and CLIPRDR for
+clipboard transfers. FreeRDP can register RDPDR and the silent RDPSND backend for protocol negotiation
+even when device redirection and playback are off. The channel allowlist excludes RDACCESS, RDPECI and
+RDPEMSC. The Windows comparison build disables the new OLE file clipboard backend
+(`WITH_CLIPRDR_FILE_WIN32`) because Tabby handles file requests through its own CLIPRDR callbacks.
+
+The adapter enables NSCodec and RemoteFX. The build includes planar, interleaved, ClearCodec and progressive
+decoders, plus MPPC, NCrush, XCrush and ZGFX compression support. Emscripten builds the WebCodecs
+backend, but the adapter sets both `GfxH264` and `GfxAVC444` to false. The server and negotiated
+capabilities determine which decoders run.
+
 ## Native comparison build
 
-Native builds are generated on demand for development and benchmarks, and retained as CI artifacts. They are not committed or published as dependencies. Build on each intended OS and CPU architecture. Requires Git, Node 18+, CMake, a C compiler and an OpenSSL 3 development
+Native builds are generated on demand for development and benchmarks, and retained as CI artifacts. They are not committed or published as dependencies. Build on each intended OS and CPU architecture. Requires Git, Node 18.18+, CMake, a C compiler and an OpenSSL 3 development
 installation with its license text. macOS also needs Xcode command-line tools; Linux needs `patchelf`; Windows
 needs Visual Studio C++ build tools (including `dumpbin`), Perl and Ninja for the target architecture.
 
@@ -56,8 +70,7 @@ CMake, e.g. `-DCMAKE_TOOLCHAIN_FILE=/path/to/vcpkg.cmake`. Build from this repos
 package does not contain the build tools or native source.
 
 The script downloads the source archive identified by `freerdp-source.json`, verifies its pinned SHA-256, and builds
-FreeRDP with `options.cmake`. Both builds apply the patch in `native/patches/` to fix a 3.34.1 compile error
-when the RemoteApp (RAIL) channel is disabled. Build tools and source stay under `.qa/freerdp-build`. The output is
+FreeRDP and WinPR directly from that archive with `options.cmake`. Build files and source stay under `.qa/freerdp-build`. The output is
 `native/bin/<platform>-<arch>/`, including the helper, its FreeRDP/WinPR/OpenSSL libraries and NTLM's required OpenSSL
 legacy provider, license notices and a
 `BUILD.json` with source identity and artifact hashes. macOS libraries are relocated beside the executable and signed
@@ -67,9 +80,27 @@ system ABI; Windows requires the applicable Microsoft C runtime. Builds for othe
 Windows helpers require the matching Microsoft Visual C++ Redistributable, as described in the
 [requirements](../docs/compatibility.md#requirements). The plugin does not install it automatically.
 
-The native comparison build records its sources, binary hashes and licenses in `native/bin/<platform>/BUILD.json`.
-These developer artifacts are not published as part of package format 6. The plugin includes portable FreeRDP
-WebAssembly and the existing platform-specific Go network helpers used by IronRDP.
+A version change does not refresh an existing `native/bin`. Start with a fresh build directory and rerun the
+native build on each target, or extract the matching CI tarball at the repository root. The workflow starts
+with an empty `native/bin`, runs the clipboard test, builds the PAM peer and retains the tarball and peer
+for 14 days. It runs on matching pull requests and pushes to `main`, by manual dispatch or as a reusable workflow.
+Pushing a feature branch alone does not run this workflow. For macOS, build locally on the target architecture.
+
+To reproduce the Linux or Windows jobs in a fresh checkout, run these commands on each target after installing
+the build dependencies and running `npm ci --ignore-scripts` and `npm run build`:
+
+```sh
+node scripts/build-freerdp-ci.mjs
+node scripts/build-pam-fixture.mjs
+```
+
+The first command creates `.qa/freerdp-<platform>-<arch>.tgz`. The second writes the test server to
+`native-artifacts/`. Set `TRD_SINGLE_NATIVE_BUILD=1` in the environment and run
+`node --import tsx --test test/unit/freerdp.ts test/unit/freerdp-pam.ts` to test the local build.
+
+Package format 6 produces one `tabby-rdp` tarball. There are no per-platform FreeRDP npm packages to regenerate.
+The plugin ships the committed WebAssembly bundle and separate Go network helpers from `bin/`. Build those
+with `npm run build:helpers` before running `npm run pack:release -- --pack-destination <directory>`. Neither the native comparison files nor the PAM peer ships with the plugin.
 
 ## WebAssembly build
 
@@ -91,9 +122,11 @@ npm run build
 ```
 
 Alternatively set `EMSDK` to an installation of that version. The script verifies the FreeRDP, LibreSSL and zlib
-source archives, builds static WASM libraries, and records source, patch and artifact hashes in `wasm/freerdp/BUILD.json`.
-The portable output and licenses are committed and included in the plugin package. CI rebuilds them with normalized compiler paths and timestamps, compares every file byte for byte, and requires this comparison and protocol tests before release staging. It never downloads a compiler
-or builds at connection time. Native comparison binaries are not published with the plugin.
+source archives, builds static WASM libraries, and records source and artifact hashes in `wasm/freerdp/BUILD.json`.
+After changing a pin, start with an empty `.qa/freerdp-wasm`, rerun the build and commit the entire
+`wasm/freerdp` directory, including licenses and the manifest. CI rebuilds the bundle with normalized
+compiler paths and timestamps and compares every file byte for byte. Release staging requires this comparison
+and the protocol tests to pass. The plugin never downloads a compiler or builds at connection time.
 
 ## Licensing
 

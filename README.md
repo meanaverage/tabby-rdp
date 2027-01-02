@@ -138,10 +138,10 @@ In an RDP profile tab's **…** menu, choose **RDP client** to switch that profi
 
 | Client | Availability | Capabilities |
 |---|---|---|
-| IronRDP (default) | macOS, Windows and Linux | The features above, subject to the server's capabilities. The 0.7.0 preview uses IronRDP Web 0.12.0. |
+| IronRDP (default) | macOS, Windows and Linux | The features above, subject to the server's capabilities. Uses IronRDP Web 0.12.0. |
 | FreeRDP | Bundled for macOS, Windows and Linux | In-tab display, keyboard/mouse, clipboard text and files/folders, scaling, resize, view only, screenshots and reconnect. Pictures, audio, shared folders, Hyper-V and H.264 are pending. No separate FreeRDP package is needed. |
 
-FreeRDP 3.34.1 is bundled as WebAssembly in the 0.7.0 preview. Existing FreeRDP selections use it on reconnect.
+Version 0.7.1 bundles FreeRDP and WinPR 3.35.1 as WebAssembly. Existing FreeRDP selections use it on reconnect.
 It uses NTLM on every platform. SSPI and Kerberos are unavailable in the WebAssembly build.
 
 A [Windows VM comparison](test/fixtures/performance/README.md#windows-comparison-2026-11-16) found similar frame rates and input latency, with higher WASM CPU and memory use. Live Linux file transfers and real PAM appliance behavior remain unqualified. See [FreeRDP builds, licensing and capability notes](native/README.md). Both clients are included in the normal plugin installation; select one using **RDP client** above.
