@@ -1584,6 +1584,26 @@ test('mapped Command routed through DesktopKeyboard preserves held left or right
         [0, 0x1d, 0], [0, 0x2f, 0], [0x8000, 0x2f, 0], [0x8000, 0x1d, 0],
     ], 'released before acceptance sends full chord on focused non-broadcast pane')
     assert.deepEqual(broadcast.packets, [], 'non-broadcast paste does not touch other pane')
+
+    // macOS with Mac-style shortcuts on: Ctrl+V also offers files, preserves held ControlLeft, swallows held V repeats/keyup, and lets the next ordinary V pass through.
+    focused.session.files.revoke()
+    focused.view.releaseInput()
+    focused.packets.length = 0
+    dispatch('keydown', { code: 'ControlLeft', key: 'Control', ctrlKey: true })
+    dispatch('keydown', { code: 'KeyV', key: 'v', ctrlKey: true })
+    dispatch('keydown', { code: 'KeyV', key: 'v', ctrlKey: true, repeat: true })
+    dispatch('keyup', { code: 'KeyV', key: 'v', ctrlKey: true })
+    focused.session.files.provider.handleFormatListResponse(true)
+    await settle()
+    dispatch('keyup', { code: 'ControlLeft', key: 'Control', ctrlKey: false })
+    dispatch('keydown', { code: 'KeyV', key: 'v' })
+    dispatch('keyup', { code: 'KeyV', key: 'v' })
+    assert.deepEqual(focused.packets, [
+        [0, 0x1d, 0],
+        [0, 0x2f, 0], [0x8000, 0x2f, 0],
+        [0x8000, 0x1d, 0],
+        [0, 0, 0x76], [0x8000, 0, 0x76],
+    ], 'macOS Ctrl+V with Mac-style shortcuts preserves held Ctrl, swallows held V, and passes next ordinary V through')
 })
 
 test('broadcasting identical files twice before acceptance and once after sends one offer, two chords and no text, and invalidates on refusal, replacement or reconnection', { skip: process.platform === 'win32' }, async t => {
@@ -1677,5 +1697,113 @@ test('broadcasting identical files twice before acceptance and once after sends 
         h.session.files.provider.handleFormatListResponse(true)
         await settle()
         assert.deepEqual(newSent, ['Ctrl+V'])
+    }
+})
+
+test('focused and broadcast file pastes stay on their desktop without stealing focus, and skip pasting when hidden or switched away', { skip: process.platform === 'win32' }, async t => {
+    const rdp = await loadBundledRdp()
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'trd-paste-193-'))
+    t.after(() => { fs.rmSync(home, { recursive: true, force: true }); copied.splice(0) })
+    for (const name of ['a.txt', 'b.txt']) { fs.writeFileSync(path.join(home, name), name) }
+    const copy = (name: string) => copied.splice(0, copied.length, path.join(home, name))
+
+    const open = () => {
+        const h = pasteHarness(t, rdp)
+        const other = {}
+        const focusActions: string[] = []
+        h.svc.app.tabs = [h.pane, other]
+        h.svc.app.activeTab = h.pane
+        h.svc.app.selectTab = () => { focusActions.push('selectTab') }
+        h.svc.takeKeyboard = async () => { focusActions.push('takeKeyboard'); return true }
+        h.svc.selectPane = () => { focusActions.push('selectPane') }
+        h.session.focusDesktop = () => { focusActions.push('focusDesktop') }
+        return { ...h, other, focusActions }
+    }
+
+    // Pressed twice before the remote answers (focused and broadcast): offered once, pasted once, no focus or tab change.
+    {
+        const h = open()
+        copy('a.txt')
+        assert.equal(h.svc.pasteClipboardFiles(h.pane), true)
+        assert.equal(h.svc.pasteClipboardFiles(h.pane), true)
+        assert.equal(h.svc.pasteToAll(h.pane), 1)
+        await settle()
+        assert.equal(h.wire.length, 1, 'offered once before acceptance')
+        assert.deepEqual(h.sent, [], 'nothing is pasted before the remote has the files')
+        await h.answer(true)
+        assert.deepEqual(h.sent, ['Ctrl+V'])
+        assert.deepEqual(h.focusActions, [])
+    }
+
+    // Other files copied before the answer: earlier offer is superseded and only the replacement pastes, for focused and broadcast.
+    for (const way of ['pasteClipboardFiles', 'pasteToAll'] as const) {
+        const h = open()
+        copy('a.txt'); h.svc[way](h.pane)
+        copy('b.txt'); h.svc[way](h.pane)
+        assert.equal(h.wire.length, 1, `${way}: replacement queues behind unanswered offer`)
+        await h.answer(true)
+        assert.deepEqual(h.sent, [], `${way}: earlier offer acceptance does not paste replacement`)
+        assert.equal(h.wire.length, 2, `${way}: replacement flushes after earlier answer`)
+        assert.match(h.session.log.join('\n'), /no Ctrl\+V: another clipboard offer replaced this one meanwhile/)
+        assert.doesNotMatch(h.session.log.join('\n'), /refused/)
+        await h.answer(true)
+        assert.deepEqual(h.sent, ['Ctrl+V'], way)
+        assert.deepEqual(h.focusActions, [], way)
+    }
+
+    // Switched to another tab before acceptance (layer stays visible in background tabs): no paste, no focus steal or tab switch.
+    for (const way of ['pasteClipboardFiles', 'pasteToAll'] as const) {
+        const h = open()
+        copy('a.txt'); h.svc[way](h.pane)
+        h.svc.app.activeTab = h.other
+        await h.answer(true)
+        assert.deepEqual(h.sent, [], `${way}: switched tab must not paste`)
+        assert.deepEqual(h.focusActions, [], `${way}: switched tab must not steal focus or switch back`)
+        assert.match(h.session.log.join('\n'), /no Ctrl\+V: the desktop stopped taking a paste from here meanwhile/)
+    }
+
+    // Desktop pane hidden (console brought to front) before acceptance: no paste, no focus steal or tab switch.
+    for (const way of ['pasteClipboardFiles', 'pasteToAll'] as const) {
+        const h = open()
+        copy('a.txt'); h.svc[way](h.pane)
+        h.session.visible = false
+        await h.answer(true)
+        assert.deepEqual(h.sent, [], `${way}: hidden pane must not paste`)
+        assert.deepEqual(h.focusActions, [], `${way}: hidden pane must not steal focus or switch tab`)
+        assert.match(h.session.log.join('\n'), /no Ctrl\+V: the desktop stopped taking a paste from here meanwhile/)
+    }
+
+    // Window hidden before acceptance: no paste and no focus change.
+    {
+        const h = open()
+        copy('a.txt'); h.svc.pasteClipboardFiles(h.pane)
+        ;(globalThis as any).document.visibilityState = 'hidden'
+        await h.answer(true)
+        assert.deepEqual(h.sent, [])
+        assert.deepEqual(h.focusActions, [])
+        assert.match(h.session.log.join('\n'), /files copied here: no Ctrl\+V: the desktop stopped taking a paste from here meanwhile/)
+    }
+
+    // Already-accepted offer invoked while switched away from the tab: no second paste and no focus steal.
+    {
+        const h = open()
+        copy('a.txt')
+        assert.equal(h.svc.pasteClipboardFiles(h.pane), true)
+        await h.answer(true)
+        assert.deepEqual(h.sent, ['Ctrl+V'])
+        h.svc.app.activeTab = h.other
+        assert.equal(h.svc.pasteClipboardFiles(h.pane), true)
+        assert.deepEqual(h.sent, ['Ctrl+V'])
+        assert.deepEqual(h.focusActions, [])
+    }
+
+    // Remote refused the offer: no paste of whatever it had before.
+    for (const way of ['pasteClipboardFiles', 'pasteToAll'] as const) {
+        const h = open()
+        copy('a.txt'); h.svc[way](h.pane)
+        await h.answer(false)
+        assert.deepEqual(h.sent, [], way)
+        assert.deepEqual(h.focusActions, [], way)
+        assert.match(h.session.log.join('\n'), /the remote refused the files/)
     }
 })

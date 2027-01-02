@@ -16,6 +16,7 @@
 - Serialize outbound clipboard announcements and match `FormatListResponse` replies to the offer they answer, keeping replacement uploads alive across earlier refusals and preventing late or timed-out answers from triggering a paste for another offer. When an answer never arrives, automatic file pastes pause until the channel synchronizes again while pasting text continues.
 - Consume failed clipboard file offers (such as FreeRDP files at or above 4 GiB or synchronous initiation errors) without leaving queue entries, sending fallback text, or injecting a delayed paste.
 - Preserve held left or right Ctrl during injected paste chords in both adapters, reset tracked modifiers on blur or canvas exit, and avoid redundant announcements or stale pastes across repeated broadcasts, refusals, replacements and reconnections.
+- Offer copied files with `Ctrl+V` as well as `⌘V` on macOS when Mac-style shortcuts are enabled, paste once when holding `V` down without forwarding repeats or keyup to the remote, and keep deferred file pastes scoped to their desktop without stealing focus or switching tabs ([#193](https://github.com/meanaverage/tabby-rdp/pull/193)).
 - IronRDP: drop late remote clipboard `FormatDataResponse` answers belonging to replaced remote offers so stale text is not published and stale file lists are not paired with a newer clipboard lock ([#197](https://github.com/meanaverage/tabby-rdp/issues/197)).
 
 ## 0.7.0

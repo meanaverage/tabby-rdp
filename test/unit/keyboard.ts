@@ -163,3 +163,68 @@ test('files copied here are offered for ⌘V and Ctrl+V with Mac-style shortcuts
     assert.deepEqual(await press('darwin', true, { ctrlKey: true }), { offers: 0, stopped: true })
     assert.deepEqual([toAll, offers], [1, 0])
 })
+
+test('holding V down for a file or broadcast paste swallows repeats and keyup, then lets the next V pass through', t => {
+    const page = installDocument(); t.after(page.restore)
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform')!
+    t.after(() => { Object.defineProperty(process, 'platform', platform) })
+    const current = pane('rdp'), app = { activeTab: current }
+    let macShortcuts = true, files = true, offers = 0, all = false, toAll = 0
+    const mirrored: string[] = []
+    const desktop = { isVisible: () => true, isViewOnly: () => false, settings: () => ({ macShortcuts }), isBroadcast: () => all,
+        pasteClipboardFiles: () => { offers++; return files }, pasteToAll: () => { toAll++ },
+        broadcastKey: (_pane: unknown, type: string, init: { code: string, repeat?: boolean }) => { mirrored.push(`${type} ${init.code}${init.repeat ? ' repeat' : ''}`) } }
+    const keyboard = new DesktopKeyboard(app, {}, desktop, {})
+    keyboard.forward = () => { }
+    current.desktop.focus()
+    const route = (type: string, more: object) => {
+        const event = Object.assign(key(type, 'KeyV'), { key: 'v', shiftKey: false, altKey: false, ctrlKey: false, metaKey: false, repeat: false, ...more })
+        keyboard.route(event)
+        return !!event.stopped
+    }
+
+    // Single-pane paste on Linux: held V pastes once, repeats and keyup are swallowed, next ordinary V passes through.
+    Object.defineProperty(process, 'platform', { ...platform, value: 'linux' })
+    macShortcuts = false; files = true; all = false; offers = 0; mirrored.length = 0
+    assert.equal(route('keydown', { ctrlKey: true }), true)
+    assert.deepEqual(
+        [route('keydown', { ctrlKey: true, repeat: true }), route('keydown', { ctrlKey: true, repeat: true }), route('keyup', { ctrlKey: true }), offers],
+        [true, true, true, 1],
+    )
+    assert.deepEqual(mirrored, [])
+    assert.deepEqual([route('keydown', {}), route('keyup', {})], [false, false])
+    assert.deepEqual(mirrored, ['keydown KeyV', 'keyup KeyV'])
+
+    // Releasing Ctrl before releasing V still swallows the held V's repeats and keyup.
+    offers = 0; mirrored.length = 0
+    assert.equal(route('keydown', { ctrlKey: true }), true)
+    assert.deepEqual([route('keydown', { repeat: true }), route('keyup', {}), offers], [true, true, 1])
+    assert.deepEqual(mirrored, [])
+    assert.deepEqual([route('keydown', {}), route('keyup', {})], [false, false])
+
+    // Broadcast paste on macOS with Ctrl+V: repeats and keyup are swallowed too, then ordinary V passes through.
+    Object.defineProperty(process, 'platform', { ...platform, value: 'darwin' })
+    macShortcuts = true; all = true; toAll = 0; offers = 0; mirrored.length = 0
+    assert.equal(route('keydown', { ctrlKey: true }), true)
+    assert.deepEqual(
+        [route('keydown', { ctrlKey: true, repeat: true }), route('keyup', { ctrlKey: true }), toAll, offers],
+        [true, true, 1, 0],
+    )
+    assert.deepEqual(mirrored, [])
+    assert.deepEqual([route('keydown', {}), route('keyup', {})], [false, false])
+    assert.deepEqual(mirrored, ['keydown KeyV', 'keyup KeyV'])
+
+    // macOS ⌘V omits keyup while ⌘ is held: the next ordinary V still resets pasteHeld and passes through, repeats included.
+    all = false; files = true; offers = 0; mirrored.length = 0
+    assert.equal(route('keydown', { metaKey: true }), true)
+    assert.deepEqual([route('keydown', {}), route('keydown', { repeat: true }), route('keyup', {})], [false, false, false])
+    assert.deepEqual(mirrored, ['keydown KeyV', 'keydown KeyV repeat', 'keyup KeyV'])
+
+    // With no files copied (non-broadcast), Ctrl+V is not taken so its repeats and keyup pass through normally.
+    files = false; offers = 0; mirrored.length = 0
+    assert.deepEqual(
+        [route('keydown', { ctrlKey: true }), route('keydown', { ctrlKey: true, repeat: true }), route('keyup', { ctrlKey: true }), offers],
+        [false, false, false, 1],
+    )
+    assert.deepEqual(mirrored, ['keydown KeyV', 'keydown KeyV repeat', 'keyup KeyV'])
+})

@@ -77,6 +77,8 @@ export class DesktopKeyboard {
     private readonly startedOn = new WeakMap<Event, DesktopPane | null>()
     /** ⌘ is down and nothing else was pressed with it (a tap sends the Windows key). */
     private metaAlone = false
+    /** The V that is down was taken for a paste: its repeats and its keyup aren't the remote's either. */
+    private pasteHeld = false
 
     constructor (
         private app: AppService,
@@ -172,7 +174,17 @@ export class DesktopKeyboard {
         // clipboard (else it pastes what it had). With Mac-style shortcuts both ⌘V and Ctrl+V paste: Ctrl+V is the
         // remote's own way, and otherwise pasted the file's name.
         const paste = event.code === 'KeyV' && !event.shiftKey && !event.altKey && (macShortcuts ? event.metaKey !== event.ctrlKey : event.ctrlKey && !event.metaKey)
+        if (event.code === 'KeyV') {
+            const taken = this.pasteHeld && (event.repeat || event.type === 'keyup')
+            this.pasteHeld = taken && event.type === 'keydown'
+            if (taken) {
+                event.stopImmediatePropagation()
+                event.preventDefault()
+                return
+            }
+        }
         if (paste && event.type === 'keydown' && !event.repeat && this.desktop.isBroadcast(pane)) {
+            this.pasteHeld = true
             // Typing into all desktops: what's copied here goes to all of them (only this one has it so far).
             this.metaAlone = false
             event.stopImmediatePropagation()
@@ -181,6 +193,7 @@ export class DesktopKeyboard {
             return
         }
         if (paste && event.type === 'keydown' && !event.repeat && this.desktop.pasteClipboardFiles(pane)) {
+            this.pasteHeld = true
             this.metaAlone = false
             event.stopImmediatePropagation()
             event.preventDefault()
