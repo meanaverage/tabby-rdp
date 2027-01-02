@@ -90,6 +90,9 @@ for measurements, checks and remaining live tests.
 | 84 | Added | Carry the cropped side in the PNG data URL. Use its ratio to the fitted side for cursor density and retain the estimate for older bundles. |
 | 85 | Added | [#2626](https://github.com/Devolutions/IronRDP/commit/888258e52ad35a79d5419144420ddb526ffb6698) sends the latest held layout once, fitted to the server’s Display Control capabilities. Later resizes go directly to the channel. |
 | 86 | Added | Pass optional millimetre dimensions and scale through both JavaScript wrappers to the session. |
+| 87 | Added | Tag pending remote clipboard data requests with their offer and lock, and drop late answers belonging to replaced remote offers. |
+| 88 | Added | Serialize outbound clipboard format lists across monitoring, withdrawals, manual sends and file uploads, and match `FormatListResponse` to the offer it answers. |
+| 89 | Added | Preserve held left or right Ctrl in `sendCtrlV`, ignore unmatched modifier keyups in `updateModifierKeyState`, and clear tracked modifiers on `releaseAllInputs`, connect and shutdown. |
 
 The RDP backend now asks for credentials through `credentialsCallback` and ignores the old account fields.
 The plugin supplies the username, password and domain through that callback when available. Older bundles use the configuration fields.
@@ -104,6 +107,10 @@ Patch 75 keeps clipboard polling, permission changes and deferred writes with th
 Patch 80 serializes remote clipboard writes across panes in the same document. A pane with a queued copy waits for focus and any write already in progress when the copy arrived. A later write from another pane leaves the older copy available for an explicit save. Delayed writes and automatic format retries check for intervening local changes when clipboard reading is enabled. The component repeats that check if the pane or window loses focus during the read. If the second read fails or focus changes again, the remote copy remains available for manual save. Receive-only sessions accept remote copies without reading the local clipboard. A pane that pauses, closes or reconnects drops queued copies and format retries. A file-only clipboard offer retires an older text retry before handling the file offer.
 A private web clipboard format identifies remote copies across windows, reloads and clipboard history, including HTML and PNG that Chromium converts. An explicit send transfers the ordinary formats and strips the marker. Browsers without marker support suppress a matching remote copy until the monitor observes different clipboard contents.
 Patch 75 also releases the WebAssembly session immediately if a connection attempt returns after it has been replaced or closed.
+
+Patch 87 tags each pending remote `FormatDataRequest` in `ironrdp-cliprdr` and `ironrdp-web` with the remote offer identifier and outgoing clipboard lock it was issued for, dropping late `FormatDataResponse` answers from replaced remote offers instead of publishing stale text or pairing a stale file list with a newer lock.
+Patch 88 coordinates outbound `FormatList` announcements across automatic clipboard monitoring, empty withdrawals, manual sends and file uploads so file offers wait behind unanswered announcements, coalesce while queued, keep timed-out wire slots reserved, and cannot be cleared or failed by an earlier refusal. Text announcements wait only behind a live file offer so text-only use and text pasting after a missing answer remain unchanged.
+Patch 89 checks `modifierKeyPressed` for held left or right Ctrl in `sendCtrlV` so pasting does not release a held Ctrl key, ignores unmatched modifier keyups in `updateModifierKeyState`, and clears tracked modifiers in `releaseAllInputs`, `connect` and `shutdown`.
 
 Static channels default to 64 MiB per message. Clipboard permits 256 MiB, and audio and DRDYNVC permit 1 MiB.
 Patches 18 and 74 let a configured static-channel set override the DRDYNVC default while preserving explicit processor
