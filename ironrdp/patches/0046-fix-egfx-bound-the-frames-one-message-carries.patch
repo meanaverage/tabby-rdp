@@ -27,15 +27,15 @@ message at the limit takes 13 ms and about 15 MB, its encoded
 acknowledgements included, and the message of 22 million frames now
 fails after 0.1 s, at 0.8 GB.
 ---
- crates/ironrdp-egfx/src/client.rs             | 23 +++++++++++-
+ crates/ironrdp-egfx/src/client/mod.rs         | 23 +++++++++++-
  .../tests/egfx/client.rs                      | 35 +++++++++++++++++++
  2 files changed, 57 insertions(+), 1 deletion(-)
 
-diff --git a/crates/ironrdp-egfx/src/client.rs b/crates/ironrdp-egfx/src/client.rs
-index 650811cc..a2e1967d 100644
---- a/crates/ironrdp-egfx/src/client.rs
-+++ b/crates/ironrdp-egfx/src/client.rs
-@@ -116,6 +116,15 @@ const MAX_SURFACE_H264_DECODERS: usize = 32;
+diff --git a/crates/ironrdp-egfx/src/client/mod.rs b/crates/ironrdp-egfx/src/client/mod.rs
+index 5dbf1cc4..46d708c1 100644
+--- a/crates/ironrdp-egfx/src/client/mod.rs
++++ b/crates/ironrdp-egfx/src/client/mod.rs
+@@ -122,6 +122,15 @@ const MAX_SURFACE_H264_DECODERS: usize = 32;
  /// would, compressed or not, such as a frame of uncompressed pixels for a surface two 8K monitors wide (253 MiB).
  const MAX_MESSAGE_SIZE: usize = 256 * 1024 * 1024;
  
@@ -51,7 +51,7 @@ index 650811cc..a2e1967d 100644
  // ============================================================================
  // Surface Management
  // ============================================================================
-@@ -525,6 +534,9 @@ enum ClientState {
+@@ -531,6 +540,9 @@ enum ClientState {
  /// This client handles capability negotiation, surface tracking,
  /// H.264 AVC420, AVC444 and RFX Progressive decode, and frame acknowledgment per [MS-RDPEGFX].
  ///
@@ -61,7 +61,7 @@ index 650811cc..a2e1967d 100644
  /// [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/da5c75f9-cd99-450c-98c4-014a496942b0
  pub struct GraphicsPipelineClient {
      handler: Box<dyn GraphicsPipelineHandler>,
-@@ -1134,11 +1146,20 @@ impl GraphicsPipelineClient {
+@@ -1322,11 +1334,20 @@ impl GraphicsPipelineClient {
  
          // Process each PDU as it is decoded, not all decoded first: a payload holds up to 256 MiB of PDUs, and decoded
          // they take several times that (the smallest PDU is 10 bytes, a decoded one 40 or more). In order behind any

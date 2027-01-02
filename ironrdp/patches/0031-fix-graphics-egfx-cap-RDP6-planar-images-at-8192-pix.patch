@@ -37,15 +37,15 @@ is released after its image. Decoding the largest image now peaks at 384
 MiB, and at 448 MiB in the EGFX client while it widens the image to RGBA
 (about 830 MiB before), and leaves the decoder holding nothing.
 ---
- crates/ironrdp-egfx/src/client.rs             |  15 +-
+ crates/ironrdp-egfx/src/client/mod.rs         |  15 +-
  .../src/rdp6/bitmap_stream/decoder.rs         | 214 +++++++++++++++++-
  2 files changed, 218 insertions(+), 11 deletions(-)
 
-diff --git a/crates/ironrdp-egfx/src/client.rs b/crates/ironrdp-egfx/src/client.rs
-index a6e02e21..36c0acc1 100644
---- a/crates/ironrdp-egfx/src/client.rs
-+++ b/crates/ironrdp-egfx/src/client.rs
-@@ -1967,7 +1967,8 @@ impl GraphicsPipelineClient {
+diff --git a/crates/ironrdp-egfx/src/client/mod.rs b/crates/ironrdp-egfx/src/client/mod.rs
+index 248dd9b8..30b76c26 100644
+--- a/crates/ironrdp-egfx/src/client/mod.rs
++++ b/crates/ironrdp-egfx/src/client/mod.rs
+@@ -2238,7 +2238,8 @@ impl GraphicsPipelineClient {
          // separate `RDPGFX_CODECID_ALPHA` (0x000C) command carrying an
          // `ALPHACODEC_BITMAP_STREAM` ([MS-RDPEGFX] 2.2.4.3), so a Planar command
          // contributes color only and the pixels are opaque.
@@ -55,7 +55,7 @@ index a6e02e21..36c0acc1 100644
  
          let update = BitmapUpdate {
              surface_id,
-@@ -2550,14 +2551,16 @@ fn bound_regions(
+@@ -2821,14 +2822,16 @@ fn bound_regions(
  ///
  /// The RDP 6.0 Planar decoder emits three bytes per pixel; `BitmapUpdate` carries
  /// four. See `decode_planar` for why the alpha byte is synthesized rather than
@@ -76,7 +76,7 @@ index a6e02e21..36c0acc1 100644
  }
  
  fn convert_bgra_to_rgba(src: &[u8]) -> Vec<u8> {
-@@ -3024,7 +3027,7 @@ mod tests {
+@@ -3313,7 +3316,7 @@ mod tests {
          ];
  
          assert_eq!(

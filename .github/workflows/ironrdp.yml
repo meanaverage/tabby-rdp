@@ -80,6 +80,20 @@ jobs:
         run: |
           npm test
           npm run check
+      - name: Binding and sign-in tests in WebAssembly
+        # The crate's tests as the browser runs it, those for wasm32 alone among them (ironrdp-web's credentials.rs),
+        # and IronRDP's own of what a connection sends, in Node (crates/ironrdp-web/tests/README.md). The build left its
+        # wasm-bindgen and the test runner in target/tools; wasm-pack downloads neither.
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        working-directory: ${{ runner.temp }}/ironrdp/crates/ironrdp-web
+        env:
+          RUSTFLAGS: --cfg getrandom_backend="wasm_js"
+        run: |
+          RUSTUP_TOOLCHAIN=$(sed -n 's/^channel = "\(.*\)"/\1/p' ../../rust-toolchain.toml)
+          export RUSTUP_TOOLCHAIN PATH="$RUNNER_TEMP/ironrdp/target/tools/bin:$PATH"
+          wasm-pack test --node --mode no-install --lib --locked
+          wasm-pack build --dev --mode no-install --target nodejs --out-dir ../../target/ironrdp-web-tests -- --locked
+          node --test tests/*.cjs
       - name: RDP backend tests and type check
         # They import wasm-pack's output, which the build made.
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}

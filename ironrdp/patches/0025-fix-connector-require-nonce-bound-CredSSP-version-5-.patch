@@ -12,7 +12,7 @@ Subject: [PATCH] fix(connector): require nonce-bound CredSSP version 5 or
  create mode 100644 crates/ironrdp-testsuite-core/tests/connector/credssp.rs
 
 diff --git a/crates/ironrdp-connector/src/credssp.rs b/crates/ironrdp-connector/src/credssp.rs
-index 03d48e05..9893875c 100644
+index 38c475d9..5fdb9316 100644
 --- a/crates/ironrdp-connector/src/credssp.rs
 +++ b/crates/ironrdp-connector/src/credssp.rs
 @@ -9,6 +9,7 @@ use tracing::debug;
@@ -34,7 +34,7 @@ index 03d48e05..9893875c 100644
  
  #[derive(Debug, Clone)]
  pub struct KerberosConfig {
-@@ -323,11 +328,22 @@ impl CredsspSequence {
+@@ -380,11 +385,22 @@ impl CredsspSequence {
  
      /// Returns Some(ts_request) when a TS request is received from server,
      /// and None when an early user auth result PDU is received instead.
@@ -57,7 +57,7 @@ index 03d48e05..9893875c 100644
                  Ok(Some(message))
              }
              CredsspState::EarlyUserAuthResult => {
-@@ -355,6 +371,8 @@ impl CredsspSequence {
+@@ -412,6 +428,8 @@ impl CredsspSequence {
          }
      }
  
@@ -68,7 +68,7 @@ index 03d48e05..9893875c 100644
      }
 diff --git a/crates/ironrdp-testsuite-core/tests/connector/credssp.rs b/crates/ironrdp-testsuite-core/tests/connector/credssp.rs
 new file mode 100644
-index 00000000..2493787f
+index 00000000..254acc78
 --- /dev/null
 +++ b/crates/ironrdp-testsuite-core/tests/connector/credssp.rs
 @@ -0,0 +1,169 @@
@@ -141,7 +141,7 @@ index 00000000..2493787f
 +        SecurityProtocol::HYBRID,
 +        ServerName::new("server"),
 +        SERVER_PUBLIC_KEY.to_vec(),
-+        None,
++        ironrdp_connector::credssp::CredsspAuth::Ntlm,
 +    )
 +    .unwrap();
 +
@@ -242,13 +242,13 @@ index 00000000..2493787f
 +    assert_eq!(pub_key_auth.len(), SIGNATURE_LEN + HASH_LEN);
 +}
 diff --git a/crates/ironrdp-testsuite-core/tests/connector/mod.rs b/crates/ironrdp-testsuite-core/tests/connector/mod.rs
-index 03b913f6..32c07966 100644
+index da9556d8..515a16c5 100644
 --- a/crates/ironrdp-testsuite-core/tests/connector/mod.rs
 +++ b/crates/ironrdp-testsuite-core/tests/connector/mod.rs
-@@ -3,6 +3,7 @@ use ironrdp_pdu::gcc;
- use ironrdp_pdu::rdp::capability_sets::{MajorPlatformType, RailSupportLevel};
- 
+@@ -5,6 +5,7 @@ use ironrdp_pdu::rdp::capability_sets::{MajorPlatformType, RailSupportLevel};
+ mod audio_playback;
  mod autodetect;
+ mod credssp_auth;
 +mod credssp;
  mod debug_redaction;
  mod display_data;

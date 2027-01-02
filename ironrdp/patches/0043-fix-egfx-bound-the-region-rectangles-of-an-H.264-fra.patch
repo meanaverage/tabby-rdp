@@ -29,17 +29,18 @@ Two limits:
   damage tracked in 64x64 tiles, every other tile of a 1920x1080 screen,
   is 255 of them.
 ---
- crates/ironrdp-egfx/src/client.rs             | 24 ++++++---
+ crates/ironrdp-egfx/src/client/mod.rs         | 24 ++++++---
  crates/ironrdp-egfx/src/pdu/avc.rs            | 13 +++--
+ .../tests/egfx/async_decode.rs                | 19 ++++++-
  .../ironrdp-testsuite-core/tests/egfx/avc.rs  | 15 ++++++
  .../tests/egfx/external_h264.rs               | 52 +++++++++++++++++++
- 4 files changed, 93 insertions(+), 11 deletions(-)
+ 5 files changed, 110 insertions(+), 13 deletions(-)
 
-diff --git a/crates/ironrdp-egfx/src/client.rs b/crates/ironrdp-egfx/src/client.rs
-index 47b82ed0..cbd6c406 100644
---- a/crates/ironrdp-egfx/src/client.rs
-+++ b/crates/ironrdp-egfx/src/client.rs
-@@ -2518,6 +2518,14 @@ fn rgba_len(rect: &ExclusiveRectangle) -> usize {
+diff --git a/crates/ironrdp-egfx/src/client/mod.rs b/crates/ironrdp-egfx/src/client/mod.rs
+index ce1e7381..76e85089 100644
+--- a/crates/ironrdp-egfx/src/client/mod.rs
++++ b/crates/ironrdp-egfx/src/client/mod.rs
+@@ -2789,6 +2789,14 @@ fn rgba_len(rect: &ExclusiveRectangle) -> usize {
  /// The most RGBA bytes one externally decoded frame is read back into: as much as the compositor holds in all.
  const MAX_H264_REGION_BYTES: u64 = 256 * 1024 * 1024;
  
@@ -54,7 +55,7 @@ index 47b82ed0..cbd6c406 100644
  fn area(rect: &ExclusiveRectangle) -> u64 {
      u64::from(rect.right.saturating_sub(rect.left)) * u64::from(rect.bottom.saturating_sub(rect.top))
  }
-@@ -2525,11 +2533,12 @@ fn area(rect: &ExclusiveRectangle) -> u64 {
+@@ -2796,11 +2804,12 @@ fn area(rect: &ExclusiveRectangle) -> u64 {
  /// Bounds what an externally decoded frame's regions ask the decoder to read back.
  ///
  /// The regions are already clipped to the destination and the surface, but each can still cover all of it, and a
@@ -72,7 +73,7 @@ index 47b82ed0..cbd6c406 100644
  fn bound_regions(
      regions: Vec<ExclusiveRectangle>,
      surface_id: u16,
-@@ -2537,12 +2546,13 @@ fn bound_regions(
+@@ -2808,12 +2817,13 @@ fn bound_regions(
      surface_height: u16,
  ) -> Vec<ExclusiveRectangle> {
      let total = regions.iter().map(area).fold(0u64, u64::saturating_add);
@@ -118,6 +119,45 @@ index fc1e3f68..3586f1c5 100644
          let mut rectangles = Vec::with_capacity(bounded_capacity);
          let mut quant_qual_vals = Vec::with_capacity(bounded_capacity);
          for _ in 0..num_regions {
+diff --git a/crates/ironrdp-testsuite-core/tests/egfx/async_decode.rs b/crates/ironrdp-testsuite-core/tests/egfx/async_decode.rs
+index e924a825..91d35b79 100644
+--- a/crates/ironrdp-testsuite-core/tests/egfx/async_decode.rs
++++ b/crates/ironrdp-testsuite-core/tests/egfx/async_decode.rs
+@@ -701,7 +701,7 @@ fn held_command_bytes_past_the_budget_give_up_the_pending_picture() {
+ fn held_region_rectangles_past_the_budget_give_up_the_pending_pictures() {
+     let log = Log::default();
+     let mut client = active_client(&log, Box::new(SilentDecoder(log.clone())));
+-    let regions = vec![Avc420Region::full_frame(16, 16, 22); 300_000];
++    let regions = vec![Avc420Region::full_frame(16, 16, 22); 65_535];
+     let many_regions = GfxPdu::WireToSurface1(WireToSurface1Pdu {
+         surface_id: 1,
+         codec_id: Codec1Type::Avc420,
+@@ -710,9 +710,24 @@ fn held_region_rectangles_past_the_budget_give_up_the_pending_pictures() {
+         bitmap_data: encode_avc420_bitmap_stream(&regions, &[0, 0, 0, 1, 0x65, 1]),
+     });
+     send(&mut client, &[start_frame(1)]);
+-    for _ in 0..14 {
++    // Each legal picture holds just under 512 KiB of rectangles. Fill 28 MiB with
++    // commands so the rectangles alone cross 32 MiB before the 16-picture limit.
++    send(&mut client, core::slice::from_ref(&many_regions));
++    let big = GfxPdu::WireToSurface1(WireToSurface1Pdu {
++        surface_id: 1,
++        codec_id: Codec1Type::ClearCodec,
++        pixel_format: PixelFormat::XRgb,
++        destination_rectangle: full_surface(),
++        bitmap_data: vec![0xEE; (4 << 20) - 1024],
++    });
++    for _ in 0..7 {
++        send(&mut client, core::slice::from_ref(&big));
++    }
++    for _ in 0..7 {
+         send(&mut client, core::slice::from_ref(&many_regions));
+     }
++    assert!(client.has_pending_decodes());
++    send(&mut client, &[many_regions]);
+ 
+     assert!(!client.has_pending_decodes());
+     assert!(log.take().contains(&"discard".to_owned()));
 diff --git a/crates/ironrdp-testsuite-core/tests/egfx/avc.rs b/crates/ironrdp-testsuite-core/tests/egfx/avc.rs
 index 6b17c5fb..5c1b450f 100644
 --- a/crates/ironrdp-testsuite-core/tests/egfx/avc.rs

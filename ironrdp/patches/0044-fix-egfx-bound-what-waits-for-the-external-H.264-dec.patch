@@ -39,24 +39,24 @@ A completion now finds its frame in constant time: frames are applied
 in the order they are handed out, so the pending ones are those handed
 out last.
 ---
- crates/ironrdp-egfx/src/client.rs             | 178 +++++++++++++++---
+ crates/ironrdp-egfx/src/client/mod.rs         | 178 +++++++++++++++---
  .../tests/egfx/external_h264.rs               |  93 ++++++++-
  2 files changed, 246 insertions(+), 25 deletions(-)
 
-diff --git a/crates/ironrdp-egfx/src/client.rs b/crates/ironrdp-egfx/src/client.rs
-index cbd6c406..951a624f 100644
---- a/crates/ironrdp-egfx/src/client.rs
-+++ b/crates/ironrdp-egfx/src/client.rs
+diff --git a/crates/ironrdp-egfx/src/client/mod.rs b/crates/ironrdp-egfx/src/client/mod.rs
+index 76e85089..52f2e3fb 100644
+--- a/crates/ironrdp-egfx/src/client/mod.rs
++++ b/crates/ironrdp-egfx/src/client/mod.rs
 @@ -61,7 +61,7 @@
  use std::collections::btree_map::Entry;
  use std::collections::{BTreeMap, BTreeSet, VecDeque};
  
--use ironrdp_core::{Decode as _, ReadCursor, impl_as_any};
-+use ironrdp_core::{Decode as _, Encode as _, ReadCursor, impl_as_any};
+-use ironrdp_core::{Decode as _, MonotonicInstant, ReadCursor, impl_as_any};
++use ironrdp_core::{Decode as _, Encode as _, MonotonicInstant, ReadCursor, impl_as_any};
  use ironrdp_dvc::{DvcClientProcessor, DvcMessage, DvcProcessor};
  use ironrdp_graphics::clearcodec::ClearCodecDecoder;
  use ironrdp_graphics::progressive::{ProgressiveDecoder, TILE_BYTES_PER_PIXEL, TILE_DIM};
-@@ -295,6 +295,30 @@ enum Queued {
+@@ -301,6 +301,30 @@ enum Queued {
      },
  }
  
@@ -87,7 +87,7 @@ index cbd6c406..951a624f 100644
  // ============================================================================
  // Handler Trait
  // ============================================================================
-@@ -557,6 +581,12 @@ pub struct GraphicsPipelineClient {
+@@ -573,6 +597,12 @@ pub struct GraphicsPipelineClient {
      h264_results: BTreeMap<u32, Option<Vec<u8>>>,
      /// Commands waiting behind a frame the external decoder has not finished.
      queue: VecDeque<Queued>,
@@ -100,7 +100,7 @@ index cbd6c406..951a624f 100644
      /// `EndFrame`s in `queue`: frames received but not yet processed.
      queued_frame_ends: u32,
      /// Surface sizes as of the commands received so far, which can be ahead of `surfaces` while commands wait in
-@@ -605,6 +635,8 @@ impl GraphicsPipelineClient {
+@@ -625,6 +655,8 @@ impl GraphicsPipelineClient {
              h264_frames: Vec::new(),
              h264_results: BTreeMap::new(),
              queue: VecDeque::new(),
@@ -109,7 +109,7 @@ index cbd6c406..951a624f 100644
              queued_frame_ends: 0,
              received_surfaces: BTreeMap::new(),
          }
-@@ -657,6 +689,10 @@ impl GraphicsPipelineClient {
+@@ -677,6 +709,10 @@ impl GraphicsPipelineClient {
      /// wait until then: surface commands read and write the pixels the frame produces, and the acknowledgement
      /// tells the server the frame was shown, which paces what it sends. Frames can be decoded ahead (all taken
      /// frames can be in flight at once); their pixels are applied in order.
@@ -120,7 +120,7 @@ index cbd6c406..951a624f 100644
      #[must_use]
      pub fn with_external_h264(mut self) -> Self {
          self.external_h264 = true;
-@@ -666,7 +702,13 @@ impl GraphicsPipelineClient {
+@@ -686,7 +722,13 @@ impl GraphicsPipelineClient {
      /// Takes the AVC420 frames to decode, in the order received (see [`Self::with_external_h264`]).
      #[must_use]
      pub fn take_h264_frames(&mut self) -> Vec<H264Frame> {
@@ -135,7 +135,7 @@ index cbd6c406..951a624f 100644
      }
  
      /// Hands back a frame from [`Self::take_h264_frames`], and processes what waited for it.
-@@ -675,25 +717,27 @@ impl GraphicsPipelineClient {
+@@ -695,25 +737,27 @@ impl GraphicsPipelineClient {
      /// the frame was not decoded (a decoder that is waiting for a key frame, say), which leaves its regions as they
      /// were. Returns the messages to send, frame acknowledgements among them.
      pub fn complete_h264_frame(&mut self, id: u32, pixels: Option<Vec<u8>>) -> PduResult<Vec<DvcMessage>> {
@@ -174,7 +174,7 @@ index cbd6c406..951a624f 100644
      }
  
      // ========================================================================
-@@ -864,8 +908,11 @@ impl GraphicsPipelineClient {
+@@ -1050,8 +1094,11 @@ impl GraphicsPipelineClient {
                          Codec1Type::Avc420 | Codec1Type::Avc444 | Codec1Type::Avc444v2
                      ) =>
              {
@@ -188,7 +188,7 @@ index cbd6c406..951a624f 100644
                  return Ok(());
              }
              other => other,
-@@ -873,7 +920,24 @@ impl GraphicsPipelineClient {
+@@ -1059,7 +1106,24 @@ impl GraphicsPipelineClient {
          if matches!(pdu, GfxPdu::EndFrame(_)) {
              self.queued_frame_ends = self.queued_frame_ends.saturating_add(1);
          }
@@ -214,7 +214,7 @@ index cbd6c406..951a624f 100644
          Ok(())
      }
  
-@@ -889,22 +953,27 @@ impl GraphicsPipelineClient {
+@@ -1075,23 +1139,28 @@ impl GraphicsPipelineClient {
              if !ready {
                  break;
              }
@@ -230,6 +230,7 @@ index cbd6c406..951a624f 100644
                          self.queued_frame_ends = self.queued_frame_ends.saturating_sub(1);
                      }
                      responses.extend(self.handle_pdu(pdu)?);
+                     if self.held.can_release_all() { responses.extend(self.release_held(None)?); }
                  }
 -                Some(Queued::H264 {
 +                Queued::H264 {
@@ -246,8 +247,8 @@ index cbd6c406..951a624f 100644
 -                None => break,
              }
          }
-         Ok(responses)
-@@ -982,6 +1051,7 @@ impl GraphicsPipelineClient {
+         responses.extend(self.release_held(None)?);
+@@ -1170,6 +1239,7 @@ impl GraphicsPipelineClient {
                  regions = regions.len(),
                  "H.264 access unit handed out"
              );
@@ -255,7 +256,7 @@ index cbd6c406..951a624f 100644
              self.h264_frames.push(H264Frame {
                  id,
                  surface_id: pdu.surface_id,
-@@ -1069,11 +1139,15 @@ impl GraphicsPipelineClient {
+@@ -1257,11 +1327,15 @@ impl GraphicsPipelineClient {
              }
          }
  
@@ -273,7 +274,7 @@ index cbd6c406..951a624f 100644
      }
  
      fn handle_pdu(&mut self, pdu: GfxPdu) -> PduResult<Vec<DvcMessage>> {
-@@ -4421,4 +4495,62 @@ mod tests {
+@@ -4710,4 +4784,62 @@ mod tests {
          assert_eq!(ack.total_frames_decoded, 4);
          assert_eq!(ack.queue_depth, QueueDepth::Unavailable);
      }

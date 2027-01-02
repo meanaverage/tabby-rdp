@@ -30,9 +30,9 @@ finishing their frames while those of the new ones start. A frame for a
 error does.
 ---
  crates/ironrdp-egfx/README.md                 |  7 +-
- crates/ironrdp-egfx/src/client.rs             | 29 +++++-
+ crates/ironrdp-egfx/src/client/mod.rs         | 29 +++++-
  .../tests/egfx/external_h264.rs               | 48 +++++++++-
- crates/ironrdp-web/src/h264.rs                | 16 +++-
+ crates/ironrdp-web/src/external_h264.rs       | 16 +++-
  .../src/H264Decoder.test.ts                   | 91 +++++++++++++++++++
  .../src/H264Decoder.ts                        | 72 +++++++++++++--
  6 files changed, 248 insertions(+), 15 deletions(-)
@@ -55,11 +55,11 @@ index d99bbd7f..84b4c2ce 100644
  the bitstream for such decoders (Annex B, and an SPS that declares output in decoding order, without which conformant
  decoders hold every picture back).
  
-diff --git a/crates/ironrdp-egfx/src/client.rs b/crates/ironrdp-egfx/src/client.rs
-index a2e1967d..0ee75f6f 100644
---- a/crates/ironrdp-egfx/src/client.rs
-+++ b/crates/ironrdp-egfx/src/client.rs
-@@ -291,6 +291,10 @@ pub struct H264Frame {
+diff --git a/crates/ironrdp-egfx/src/client/mod.rs b/crates/ironrdp-egfx/src/client/mod.rs
+index 46d708c1..4a2705cc 100644
+--- a/crates/ironrdp-egfx/src/client/mod.rs
++++ b/crates/ironrdp-egfx/src/client/mod.rs
+@@ -297,6 +297,10 @@ pub struct H264Frame {
      pub data: Vec<u8>,
      /// Whether the access unit holds an IDR picture, which a new decoder can start from.
      pub key_frame: bool,
@@ -70,7 +70,7 @@ index a2e1967d..0ee75f6f 100644
  }
  
  /// A command waiting to be applied, in the order the server sent it.
-@@ -605,6 +609,10 @@ pub struct GraphicsPipelineClient {
+@@ -621,6 +625,10 @@ pub struct GraphicsPipelineClient {
      /// `queue`: a frame is handed out when it arrives, and its regions are bounded by its surface then. Like
      /// `surfaces`, it leaves out surfaces too large for the compositor.
      received_surfaces: BTreeMap<u16, (u16, u16)>,
@@ -81,7 +81,7 @@ index a2e1967d..0ee75f6f 100644
  }
  
  impl GraphicsPipelineClient {
-@@ -651,6 +659,8 @@ impl GraphicsPipelineClient {
+@@ -671,6 +679,8 @@ impl GraphicsPipelineClient {
              held_bytes: 0,
              queued_frame_ends: 0,
              received_surfaces: BTreeMap::new(),
@@ -90,7 +90,7 @@ index a2e1967d..0ee75f6f 100644
          }
      }
  
-@@ -700,7 +710,9 @@ impl GraphicsPipelineClient {
+@@ -720,7 +730,9 @@ impl GraphicsPipelineClient {
      /// handler may advertise capability sets from V10 on, which imply it. Commands after it, including its `EndFrame` and so its `FrameAcknowledge`,
      /// wait until then: surface commands read and write the pixels the frame produces, and the acknowledgement
      /// tells the server the frame was shown, which paces what it sends. Frames can be decoded ahead (all taken
@@ -101,7 +101,7 @@ index a2e1967d..0ee75f6f 100644
      ///
      /// What waits is bounded at all times: it is checked as each command is queued and each frame completes, and
      /// the command or completion that takes it past 65,536 commands (frames included), or past 512 MiB of them and
-@@ -895,6 +907,7 @@ impl GraphicsPipelineClient {
+@@ -1081,6 +1093,7 @@ impl GraphicsPipelineClient {
      /// Queues a decoded PDU; with an external H.264 decoder, an AVC420 frame is handed out right away, so that
      /// decoding overlaps with receiving what follows.
      fn enqueue(&mut self, pdu: GfxPdu) -> PduResult<()> {
@@ -109,7 +109,7 @@ index a2e1967d..0ee75f6f 100644
          match &pdu {
              GfxPdu::CreateSurface(create) if create.width != 0 && create.height != 0 => {
                  if Compositor::holds_surface(create.width, create.height) {
-@@ -904,12 +917,22 @@ impl GraphicsPipelineClient {
+@@ -1090,12 +1103,22 @@ impl GraphicsPipelineClient {
                      // Refused along with the surface it replaces (see `handle_create_surface`).
                      self.received_surfaces.remove(&create.surface_id);
                  }
@@ -133,7 +133,7 @@ index a2e1967d..0ee75f6f 100644
              _ => {}
          }
          let pdu = match pdu {
-@@ -1064,6 +1087,7 @@ impl GraphicsPipelineClient {
+@@ -1252,6 +1275,7 @@ impl GraphicsPipelineClient {
                  "H.264 access unit handed out"
              );
              self.held_bytes = self.held_bytes.saturating_add(data.len());
@@ -141,7 +141,7 @@ index a2e1967d..0ee75f6f 100644
              self.h264_frames.push(H264Frame {
                  id,
                  surface_id: pdu.surface_id,
-@@ -1071,6 +1095,7 @@ impl GraphicsPipelineClient {
+@@ -1259,6 +1283,7 @@ impl GraphicsPipelineClient {
                  regions: regions.clone(),
                  data,
                  key_frame,
@@ -212,10 +212,10 @@ index b7e063d4..9229e92e 100644
 +        .collect();
 +    assert_eq!(ended, [(1, vec![]), (2, vec![]), (2, vec![1, 2]), (4, vec![2])]);
 +}
-diff --git a/crates/ironrdp-web/src/h264.rs b/crates/ironrdp-web/src/h264.rs
+diff --git a/crates/ironrdp-web/src/external_h264.rs b/crates/ironrdp-web/src/external_h264.rs
 index e9a2f5e7..1318ff0b 100644
---- a/crates/ironrdp-web/src/h264.rs
-+++ b/crates/ironrdp-web/src/h264.rs
+--- a/crates/ironrdp-web/src/external_h264.rs
++++ b/crates/ironrdp-web/src/external_h264.rs
 @@ -7,8 +7,9 @@
  //!
  //! The decoder object has `decode(frame, done)` and optionally `close()`. `frame` is `{ id, surfaceId, keyFrame,

@@ -1,0 +1,105 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: meanaverage <18336095+meanaverage@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 08:21:39 -0800
+Subject: [PATCH] fix(web): forward optional physical dimensions on resize
+
+Preserve both millimetre values and the scale from the public API to the session binding.
+---
+ .../src/interfaces/UserInteraction.ts         |  8 ++++++-
+ .../src/services/PublicAPI.ts                 | 10 ++++++--
+ .../src/services/remote-desktop.service.ts    | 10 ++++++--
+ .../src/services/resize.test.ts               | 23 +++++++++++++++++++
+ 4 files changed, 46 insertions(+), 5 deletions(-)
+ create mode 100644 web-client/iron-remote-desktop/src/services/resize.test.ts
+
+diff --git a/web-client/iron-remote-desktop/src/interfaces/UserInteraction.ts b/web-client/iron-remote-desktop/src/interfaces/UserInteraction.ts
+index 12f8a1ee..97f8f463 100644
+--- a/web-client/iron-remote-desktop/src/interfaces/UserInteraction.ts
++++ b/web-client/iron-remote-desktop/src/interfaces/UserInteraction.ts
+@@ -36,7 +36,13 @@ export interface UserInteraction {
+ 
+     onClipboardRemoteUpdateCallback(callback: Callback<void>): void;
+ 
+-    resize(width: number, height: number, scale?: number): void;
++    resize(
++        width: number,
++        height: number,
++        scale?: number | null,
++        physicalWidth?: number | null,
++        physicalHeight?: number | null,
++    ): void;
+ 
+     setEnableClipboard(enable: boolean): void;
+ 
+diff --git a/web-client/iron-remote-desktop/src/services/PublicAPI.ts b/web-client/iron-remote-desktop/src/services/PublicAPI.ts
+index 683906ee..8d6a0277 100644
+--- a/web-client/iron-remote-desktop/src/services/PublicAPI.ts
++++ b/web-client/iron-remote-desktop/src/services/PublicAPI.ts
+@@ -71,8 +71,14 @@ export class PublicAPI {
+         this.remoteDesktopService.setCursorStyleOverride(style);
+     }
+ 
+-    private resize(width: number, height: number, scale?: number) {
+-        this.remoteDesktopService.resizeDynamic(width, height, scale);
++    private resize(
++        width: number,
++        height: number,
++        scale?: number | null,
++        physicalWidth?: number | null,
++        physicalHeight?: number | null,
++    ) {
++        this.remoteDesktopService.resizeDynamic(width, height, scale, physicalWidth, physicalHeight);
+     }
+ 
+     private setEnableClipboard(enable: boolean) {
+diff --git a/web-client/iron-remote-desktop/src/services/remote-desktop.service.ts b/web-client/iron-remote-desktop/src/services/remote-desktop.service.ts
+index c2922f3c..a49454c6 100644
+--- a/web-client/iron-remote-desktop/src/services/remote-desktop.service.ts
++++ b/web-client/iron-remote-desktop/src/services/remote-desktop.service.ts
+@@ -341,9 +341,15 @@ export class RemoteDesktopService {
+         this.canvas = canvas;
+     }
+ 
+-    resizeDynamic(width: number, height: number, scale?: number) {
++    resizeDynamic(
++        width: number,
++        height: number,
++        scale?: number | null,
++        physicalWidth?: number | null,
++        physicalHeight?: number | null,
++    ) {
+         this.dynamicResizeObservable.publish({ width, height });
+-        this.session?.resize(width, height, scale);
++        this.session?.resize(width, height, scale, physicalWidth, physicalHeight);
+     }
+ 
+     /// Triggered by the browser when local clipboard is updated. Clipboard backend should
+diff --git a/web-client/iron-remote-desktop/src/services/resize.test.ts b/web-client/iron-remote-desktop/src/services/resize.test.ts
+new file mode 100644
+index 00000000..f0278c06
+--- /dev/null
++++ b/web-client/iron-remote-desktop/src/services/resize.test.ts
+@@ -0,0 +1,23 @@
++import { expect, it, vi } from 'vitest';
++import { RemoteDesktopService } from './remote-desktop.service';
++import { ClipboardService } from './clipboard.service';
++import { PublicAPI } from './PublicAPI';
++import type { Session } from '../interfaces/Session';
++import type { RemoteDesktopModule } from '../interfaces/RemoteDesktopModule';
++
++it('passes optional scale and physical dimensions through both resize calls', () => {
++    const module = {} as RemoteDesktopModule;
++    const service = new RemoteDesktopService(module);
++    const resize = vi.fn();
++    service.session = { resize } as unknown as Session;
++    const api = new PublicAPI(service, new ClipboardService(service, module)).getExposedFunctions();
++
++    api.resize(1920, 1080, 150, 339, 191);
++    api.resize(1024, 768);
++    api.resize(1600, 900, null, null, 159);
++    expect(resize.mock.calls).toEqual([
++        [1920, 1080, 150, 339, 191],
++        [1024, 768, undefined, undefined, undefined],
++        [1600, 900, null, null, 159],
++    ]);
++});

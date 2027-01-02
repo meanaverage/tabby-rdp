@@ -4,12 +4,40 @@ Date: Tue, 1 Dec 2026 22:22:02 -0800
 Subject: [PATCH] Allow JavaScript-only builds of the web component and backend
 
 ---
+ web-client/iron-remote-desktop-rdp/src/main.ts    | 2 +-
+ web-client/iron-remote-desktop-rdp/tsconfig.json  | 2 +-
  web-client/iron-remote-desktop-rdp/vite.config.ts | 7 ++++---
  web-client/iron-remote-desktop/vite.config.ts     | 7 ++++---
- 2 files changed, 8 insertions(+), 6 deletions(-)
+ 4 files changed, 10 insertions(+), 8 deletions(-)
 
+diff --git a/web-client/iron-remote-desktop-rdp/src/main.ts b/web-client/iron-remote-desktop-rdp/src/main.ts
+index d1cfb62f..1f91940f 100644
+--- a/web-client/iron-remote-desktop-rdp/src/main.ts
++++ b/web-client/iron-remote-desktop-rdp/src/main.ts
+@@ -9,7 +9,7 @@ import wasm_init, {
+     Extension,
+     RdpFile,
+ } from '../../../crates/ironrdp-web/pkg/ironrdp_web';
+-import type { CredentialsRequirement } from '@devolutions/iron-remote-desktop';
++import type { CredentialsRequirement } from '../../iron-remote-desktop/src/interfaces/CredentialsRequirement';
+ import type { H264Done, H264Frame } from './H264Decoder';
+ 
+ /**
+diff --git a/web-client/iron-remote-desktop-rdp/tsconfig.json b/web-client/iron-remote-desktop-rdp/tsconfig.json
+index d9175cc5..7fbee199 100644
+--- a/web-client/iron-remote-desktop-rdp/tsconfig.json
++++ b/web-client/iron-remote-desktop-rdp/tsconfig.json
+@@ -19,7 +19,7 @@
+     "strictNullChecks": true,
+     "noImplicitAny": true,
+     "outDir": "dist",
+-    "rootDir": "src",
++    "rootDir": "..",
+     "types": ["ua-parser-js"],
+     "skipLibCheck": true,
+     "paths": {
 diff --git a/web-client/iron-remote-desktop-rdp/vite.config.ts b/web-client/iron-remote-desktop-rdp/vite.config.ts
-index 256e5097..19a83e69 100644
+index cefb07fb..25d3956d 100644
 --- a/web-client/iron-remote-desktop-rdp/vite.config.ts
 +++ b/web-client/iron-remote-desktop-rdp/vite.config.ts
 @@ -4,7 +4,7 @@ import topLevelAwait from 'vite-plugin-top-level-await';
@@ -21,7 +49,7 @@ index 256e5097..19a83e69 100644
      test: {
          environment: 'jsdom',
      },
-@@ -22,8 +22,9 @@ export default defineConfig({
+@@ -22,9 +22,10 @@ export default defineConfig({
      },
      plugins: [
          topLevelAwait(),
@@ -29,6 +57,7 @@ index 256e5097..19a83e69 100644
 +        // Tabby bundles JavaScript and checks types separately.
 +        mode !== 'tabby' && dtsPlugin({
              rollupTypes: true,
+             bundledPackages: ['@devolutions/iron-remote-desktop'],
          }),
      ],
 -});

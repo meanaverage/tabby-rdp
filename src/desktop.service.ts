@@ -4651,13 +4651,16 @@ export class RemoteDesktopService {
             // handshake. Its basic console is a picture, keyboard and mouse: no channels for sound, files or resizing.
             const basic = endpoint.hyperv === 'basic'
             const config = session.ui.configBuilder()
-                .withUsername(username)
-                .withPassword(credentials.password)
                 .withDestination(session.traceDestination)
                 .withProxyAddress(session.proxy!.url)
-                .withServerDomain(domain)
                 .withAuthToken(session.proxy!.token)
                 .withDesktopSize({ width, height })
+            if (typeof rdp.credentialsCallback === 'function') {
+                const { password } = credentials
+                config.withExtension(rdp.credentialsCallback(() => ({ username, password, domain })))
+            } else {
+                config.withUsername(username).withPassword(credentials.password).withServerDomain(domain)
+            }
             // Ask for the Retina scale on the initial connection too: a post-connect resize alone does not always
             // apply it on the first connection to a Windows session.
             if (!basic && size.scale !== 100 && spec.kind === 'windows' && typeof rdp.desktopScaleFactor === 'function') {
