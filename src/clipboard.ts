@@ -101,6 +101,7 @@ export const COPY_FROM_REMOTE = 'Copy from remote desktop'
 interface ClipboardRecovery {
     receiving: () => boolean
     clear?: () => void
+    remoteChanged?: () => void
     toast: (text: string, actions?: { label: string, run: () => void }[], hideAfter?: number) => void
 }
 
@@ -157,6 +158,7 @@ export function setUpClipboard (
     const pendingCopy = () => ui.saveRemoteClipboardData && canCopy() ? copy : undefined
     if (recovery && applied !== 'off') {
         ui.onClipboardRemoteUpdateCallback?.(() => {
+            recovery.remoteChanged?.()
             if (pendingCopy()) {
                 recovery.toast('A copy from the remote desktop is ready.', [action], 15000)
             } else {

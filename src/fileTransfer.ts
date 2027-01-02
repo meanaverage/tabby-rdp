@@ -85,9 +85,11 @@ interface FormatListResponseMatch {
 interface FormatListCoordinator {
     announceFiles (send: () => void, owner?: unknown, onSendFailure?: (error: unknown) => void): FormatListOffer
     handleFormatListResponse (ok: boolean): FormatListResponseMatch | null
+    rollbackUnsentFileOffer? (owner?: unknown): FormatListResponseMatch | null
     isSynchronized (): boolean
     onSynchronized (listener: () => void): () => void
     onAnnouncement (listener: (kind: 'clipboard' | 'files', id: number) => void): () => void
+    onRemoteClipboardChanged? (listener: () => void): () => void
     takeLastManualClipboardOffer (): FormatListOffer | null
 }
 
@@ -231,9 +233,14 @@ class LocalFormatListCoordinator implements FormatListCoordinator {
     }
 
     private markTimedOut (entry: LocalEntry): void {
+        const inOutstanding = this.outstanding.includes(entry)
+        const isQueued = this.queued === entry
+        if (!inOutstanding && !isQueued) {
+            return
+        }
         entry.timedOut = true
         this.desynchronized = true
-        if (this.queued === entry) {
+        if (isQueued) {
             this.queued = null
             for (const pending of this.outstanding) {
                 pending.timedOut = true
@@ -571,8 +578,42 @@ function namesIn (folder: string, most: number): { names: string[], more: boolea
  * read a folder through what it opened), so a program on this computer swapping folders while the walk runs, at the
  * right moments, can get past that; it could read such files itself.
  */
-export function entriesFor (paths: string[]): { entries: any[], leftOut: number, cut: boolean } {
+interface WatchedPath {
+    real: string
+    isDir: boolean
+    dev: number
+    ino: number
+    size: number
+    mtimeMs: number
+}
+
+interface PasteSnapshot {
+    roots: { raw: string, real: string | null }[]
+    watched: WatchedPath[]
+}
+
+function snapshotMatches (snapshot: PasteSnapshot): boolean {
+    for (const root of snapshot.roots) {
+        if (resolved(root.raw) !== root.real) {
+            return false
+        }
+    }
+    for (const item of snapshot.watched) {
+        const now = fs.lstatSync(item.real, { throwIfNoEntry: false })
+        if (!now || now.isDirectory() !== item.isDir || now.dev !== item.dev || now.ino !== item.ino || now.mtimeMs !== item.mtimeMs) {
+            return false
+        }
+        if (!item.isDir && (!now.isFile() || now.size !== item.size)) {
+            return false
+        }
+    }
+    return true
+}
+
+function collectEntries (paths: string[]): { entries: any[], leftOut: number, cut: boolean, snapshot: PasteSnapshot } {
     const entries: any[] = []
+    const roots: { raw: string, real: string | null }[] = []
+    const watched: WatchedPath[] = []
     let leftOut = 0
     let cut = false
     // What the walk has looked at: names read, and folders opened (see MAX_LOOKED_AT); links resolved (MAX_LINKS).
@@ -588,6 +629,7 @@ export function entriesFor (paths: string[]): { entries: any[], leftOut: number,
             return
         }
         entries.push({ file: null, name, size: 0, lastModified: 0, path: parent, isDirectory: true })
+        watched.push({ real, isDir: true, dev: stat.dev, ino: stat.ino, size: 0, mtimeMs: stat.mtimeMs })
         looked++
         if (depth >= MAX_DEPTH) {
             // What is in it would be deeper than the limit.
@@ -643,6 +685,7 @@ export function entriesFor (paths: string[]): { entries: any[], leftOut: number,
             }
             if (child.stat.isFile()) {
                 entries.push({ file: new DiskFile(child.real, child.stat, child.name), name: child.name, size: child.stat.size, lastModified: child.stat.mtimeMs, path: inner })
+                watched.push({ real: child.real, isDir: false, dev: child.stat.dev, ino: child.stat.ino, size: child.stat.size, mtimeMs: child.stat.mtimeMs })
             } else {
                 folder(child.name, child.real, child.stat, root, outer, inner, depth + 1)
             }
@@ -660,18 +703,26 @@ export function entriesFor (paths: string[]): { entries: any[], leftOut: number,
         } catch (e: any) {
             // Gone since it was copied, or a link that leads nowhere: nothing to send, as for a link in a folder.
             if (e?.code === 'ENOENT' || e?.code === 'ENOTDIR' || e?.code === 'ELOOP') {
+                roots.push({ raw: p, real: null })
                 continue
             }
             throw e
         }
+        roots.push({ raw: p, real })
         const stat = fs.lstatSync(real, { throwIfNoEntry: false })
         if (stat?.isFile()) {
             const name = path.basename(p)
             entries.push({ file: new DiskFile(real, stat, name), name, size: stat.size, lastModified: stat.mtimeMs, path: undefined })
+            watched.push({ real, isDir: false, dev: stat.dev, ino: stat.ino, size: stat.size, mtimeMs: stat.mtimeMs })
         } else if (stat?.isDirectory()) {
             folder(path.basename(p), real, stat, real, [], undefined, 0)
         }
     }
+    return { entries, leftOut, cut, snapshot: { roots, watched } }
+}
+
+export function entriesFor (paths: string[]): { entries: any[], leftOut: number, cut: boolean } {
+    const { entries, leftOut, cut } = collectEntries(paths)
     return { entries, leftOut, cut }
 }
 
@@ -741,8 +792,8 @@ export class FileTransfer {
     offered: RemoteFile[] = []
     /** Where the last save went (for tests and "Show in Finder"). */
     lastSaved: string[] = []
-    /** The active copied-files paste offer, its state ('waiting' until accepted, then 'accepted' until done or invalidated). */
-    private activePaste: { key: string, offerId: number, state: 'waiting' | 'accepted' } | null = null
+    /** The active copied-files paste offer, its stat snapshot, and state ('waiting' until accepted, then 'accepted' until done or invalidated). */
+    private activePaste: { key: string, snapshot: PasteSnapshot, offerId: number, state: 'waiting' | 'accepted' } | null = null
     /** The most recent file offer tracked by send(), with its own cancellation trigger and completion state. */
     private currentOffer: {
         id: number
@@ -777,6 +828,12 @@ export class FileTransfer {
     private handlingFormatListResponse = false
     /** Offer created by wrapped sendInitiateFileCopy on the fallback localCoordinator path. */
     private lastLocalFileOffer: FormatListOffer | null = null
+    /** Offer currently active on the wire on the fallback localCoordinator path (for watchdog timeout marking). */
+    private activeLocalOffer: FormatListOffer | null = null
+    /** True while FileTransfer.send() is dispatching a localCoordinator batch to provider.uploadFiles(). */
+    private dispatchingLocalUpload = false
+    /** Replacement upload queued in localCoordinator waiting behind an unanswered outbound announcement. */
+    private queuedLocalUpload: { resolve: () => void, reject: (err: unknown) => void, cancel: () => void } | null = null
     /** Error thrown synchronously by sendInitiateFileCopy before any wire announcement went out. */
     private lastInitError: unknown = undefined
     /** Whether the remote was refused files offered before the clipboard narrowed (said once: it asks for each part). */
@@ -828,11 +885,11 @@ export class FileTransfer {
         this.generationFiltered = !!this.provider.generationFiltered
         this.localCoordinator = this.generationFiltered ? null : new LocalFormatListCoordinator()
         // Intercept sendInitiateFileCopy to detect pre-announcement throws (which RdpFileTransferProvider.uploadFiles
-        // catches inside its Promise executor) and to run the fallback coordinator on older vendor bundles.
+        // catches inside its Promise executor) and to run the fallback coordinator when uploadFiles() is invoked directly.
         const origSendInitiate = this.provider.sendInitiateFileCopy?.bind(this.provider)
         if (origSendInitiate) {
             this.provider.sendInitiateFileCopy = (files: any[]) => {
-                if (!this.usesLocalCoordinator()) {
+                if (!this.usesLocalCoordinator() || this.dispatchingLocalUpload) {
                     try {
                         origSendInitiate(files)
                     } catch (err) {
@@ -842,10 +899,11 @@ export class FileTransfer {
                     return
                 }
                 const state = this.provider.uploadState
+                const token = { state }
                 try {
                     const offer = this.localCoordinator!.announceFiles(
                         () => origSendInitiate(files),
-                        state,
+                        token,
                         err => {
                             if (state && this.provider.uploadState === state) {
                                 this.provider.failPendingUpload?.('Failed to initiate file upload')
@@ -854,6 +912,7 @@ export class FileTransfer {
                         },
                     )
                     this.lastLocalFileOffer = offer
+                    this.activeLocalOffer = offer
                     if (state) {
                         state._offer = offer
                     }
@@ -864,11 +923,22 @@ export class FileTransfer {
                 }
             }
         }
+        const origIsUploadInProgress = this.provider.isUploadInProgress?.bind(this.provider)
+        if (origIsUploadInProgress) {
+            this.provider.isUploadInProgress = () => origIsUploadInProgress() || (this.usesLocalCoordinator() && this.queuedLocalUpload !== null)
+        }
         // On older vendor bundles, cancel an unsent queued upload if torn down before the preceding answer arrives,
+        // mark unanswered drop/picker watchdog timeouts on the coordinator so focused text sync is never stalled,
         // and prevent an earlier upload's refusal from failing a replacement upload.
         const origFailPending = this.provider.failPendingUpload?.bind(this.provider)
         if (origFailPending) {
             this.provider.failPendingUpload = (message: string) => {
+                if (this.usesLocalCoordinator()) {
+                    if (typeof message === 'string' && /did not request the files in time/i.test(message)) {
+                        this.activeLocalOffer?.markTimedOut()
+                    }
+                    this.cancelQueuedLocalUpload(new Error(message))
+                }
                 this.provider.uploadState?._offer?.cancelIfUnsent?.()
                 origFailPending(message)
             }
@@ -876,6 +946,9 @@ export class FileTransfer {
         const origSupersede = this.provider.supersedeUpload?.bind(this.provider)
         if (origSupersede) {
             this.provider.supersedeUpload = () => {
+                if (this.usesLocalCoordinator() && !this.dispatchingLocalUpload) {
+                    this.cancelQueuedLocalUpload()
+                }
                 this.provider.uploadState?._offer?.cancelIfUnsent?.()
                 origSupersede()
             }
@@ -890,9 +963,10 @@ export class FileTransfer {
                 this.handlingFormatListResponse = true
                 try {
                     const answered = this.localCoordinator!.handleFormatListResponse(ok)
-                    if (!ok && answered && (answered.kind !== 'files' || answered.owner !== this.provider.uploadState || answered.alreadySettled)) {
+                    const answeredState = (answered?.owner as { state?: unknown } | undefined)?.state ?? answered?.owner
+                    if (!ok && answered && (answered.kind !== 'files' || answeredState !== this.provider.uploadState || answered.alreadySettled)) {
                         this.provider.emit?.('format-list-response', ok)
-                        if (answered.kind === 'files' && answered.owner === this.provider.uploadState && answered.alreadySettled) {
+                        if (answered.kind === 'files' && answeredState === this.provider.uploadState && answered.alreadySettled) {
                             this.provider.supersedeUpload?.()
                             this.provider.resumeUploadMonitoring?.()
                         }
@@ -904,6 +978,11 @@ export class FileTransfer {
                 }
             }
         }
+        this.provider.on?.('upload-dispatched', (_ids: unknown, dropped: any[]) => {
+            if (Array.isArray(dropped)) {
+                this.activateSent(dropped)
+            }
+        })
         this.provider.on('format-list-response', (ok: boolean) => {
             if (this.generationFiltered) {
                 this.handleFreeRDPResponse(!!ok)
@@ -1024,6 +1103,7 @@ export class FileTransfer {
     revoke (): void {
         this.activePaste = null
         this.currentOffer?.cancel('superseded')
+        this.cancelQueuedLocalUpload()
         this.waiting.splice(0).forEach(request => this.refuse(request))
         try {
             if (this.provider.isUploadInProgress?.()) {
@@ -1032,6 +1112,45 @@ export class FileTransfer {
             this.provider.retainedFiles = undefined
         } catch (e: any) {
             this.log(`files: offered files not taken back: ${e?.message ?? e}`)
+        }
+    }
+
+    /** Invalidates cached file acceptance after an outbound non-file clipboard announcement (such as FreeRDP text). */
+    invalidatePaste (): void {
+        this.activePaste = null
+        if (this.generationFiltered) {
+            this.currentOffer?.cancel('superseded')
+            this.provider.supersedeUpload?.()
+        }
+    }
+
+    /** Invalidates cached file acceptance after an incoming remote clipboard change (including text-only copies). */
+    remoteClipboardChanged (): void {
+        this.activePaste = null
+    }
+
+    /** Switches FileTransfer's active serving list to `entries` once that offer actually goes onto the wire. */
+    private activateSent (entries: any[]): void {
+        this.sent = entries
+        this.disk = Promise.resolve()
+        this.served.forEach(served => this.fail(served.streamId))
+        this.served.clear()
+        this.dropReading(r => r.since !== null)
+        this.waiting.splice(0).forEach(request => this.fail(request.streamId))
+        this.unanswered = false
+    }
+
+    private cancelQueuedLocalUpload (error?: unknown): void {
+        const queued = this.queuedLocalUpload
+        if (!queued) {
+            return
+        }
+        this.queuedLocalUpload = null
+        queued.cancel()
+        if (error !== undefined) {
+            queued.reject(error)
+        } else {
+            queued.resolve()
         }
     }
 
@@ -1073,6 +1192,13 @@ export class FileTransfer {
                     }
                 }),
             )
+            if (typeof coordinator.onRemoteClipboardChanged === 'function') {
+                this.unsubscribeCoordinator.push(
+                    coordinator.onRemoteClipboardChanged(() => {
+                        this.remoteClipboardChanged()
+                    }),
+                )
+            }
         }
         return coordinator
     }
@@ -1433,42 +1559,110 @@ export class FileTransfer {
         let cancelOffer: ((reason: PasteRejectReason) => void) | null = null
         try {
             this.nothingOffered = false
-            // The new offer takes the last one's place, and its reads with it: requests still waiting were for those,
-            // and so were those being read. Each gets an error, and what the provider answers for them after that is
-            // dropped (see the constructor). A pasted file's part still being read from disk goes on being read, and
-            // keeps the room it took until then, when its request gets the error (see fetch): what it reads is in
-            // memory all the same. The new offer's parts are read on their own, not after those.
-            this.sent = entries
-            this.disk = Promise.resolve()
-            this.served.forEach(served => this.fail(served.streamId))
-            this.served.clear()
-            this.dropReading(r => r.since !== null)
-            this.waiting.splice(0).forEach(request => this.fail(request.streamId))
-            this.unanswered = false
-            const upload = this.provider.uploadFiles(entries)
-            if (this.lastInitError !== undefined) {
-                // sendInitiateFileCopy threw before anything went on the wire (RdpFileTransferProvider already
-                // emitted 'error' and rejected completion). Leave no queue entry and swallow the rejection.
-                this.lastInitError = undefined
-                this.lastLocalFileOffer = null
-                upload?.completion?.catch(() => undefined)
-                return null
-            }
             let offer: FormatListOffer
-            if (this.generationFiltered) {
-                offer = this.createFreeRDPOffer()
-            } else {
-                const externalOffer = typeof this.provider.getLastFileOffer === 'function' ? this.provider.getLastFileOffer() : null
-                if (externalOffer && externalOffer !== prevExternalOffer) {
-                    offer = externalOffer
-                } else if (this.lastLocalFileOffer) {
-                    offer = this.lastLocalFileOffer
-                } else if (coordinator) {
-                    // Mocked provider.uploadFiles() bypassed sendInitiateFileCopy: still register on the coordinator.
-                    offer = coordinator.announceFiles(() => { })
-                } else {
-                    offer = this.createFreeRDPOffer()
+            let completion: Promise<void>
+            if (this.usesLocalCoordinator()) {
+                // Keep A's serving state in both FileTransfer and the older bundled provider intact until B
+                // actually dispatches onto the wire, so a remote read for A can never return B's bytes.
+                this.cancelQueuedLocalUpload()
+                const token: { state?: unknown } = {}
+                let dispatched = false
+                let upload: any = null
+                let initError: unknown = undefined
+                let resolveQueued!: () => void
+                let rejectQueued!: (err: unknown) => void
+                const queuedCompletion = new Promise<void>((res, rej) => {
+                    resolveQueued = res
+                    rejectQueued = rej
+                })
+                let myQueued: { resolve: () => void, reject: (err: unknown) => void, cancel: () => void } | null = null
+                const dispatch = () => {
+                    if (myQueued && this.queuedLocalUpload === myQueued) {
+                        this.queuedLocalUpload = null
+                    }
+                    this.activateSent(entries)
+                    this.lastInitError = undefined
+                    this.dispatchingLocalUpload = true
+                    try {
+                        upload = this.provider.uploadFiles(entries)
+                    } finally {
+                        this.dispatchingLocalUpload = false
+                    }
+                    if (this.lastInitError !== undefined) {
+                        initError = this.lastInitError
+                        this.lastInitError = undefined
+                        upload?.completion?.catch(() => undefined)
+                        throw initError
+                    }
+                    token.state = this.provider.uploadState
+                    dispatched = true
+                    if (myQueued) {
+                        this.activeLocalOffer = offer
+                        upload.completion.then(resolveQueued, rejectQueued)
+                    }
                 }
+                try {
+                    offer = this.localCoordinator!.announceFiles(dispatch, token, err => {
+                        if (myQueued && this.queuedLocalUpload === myQueued) {
+                            this.queuedLocalUpload = null
+                        }
+                        if (err !== initError) {
+                            rejectQueued(err)
+                        } else {
+                            resolveQueued()
+                        }
+                    })
+                } catch (err) {
+                    if (initError !== undefined && err === initError) {
+                        // sendInitiateFileCopy threw before anything went on the wire (RdpFileTransferProvider already
+                        // emitted 'error' and rejected completion). Leave no queue entry and avoid duplicate toasts.
+                        return null
+                    }
+                    throw err
+                }
+                if (dispatched) {
+                    this.activeLocalOffer = offer
+                    completion = upload.completion
+                } else {
+                    myQueued = {
+                        resolve: resolveQueued,
+                        reject: rejectQueued,
+                        cancel: () => offer.cancelIfUnsent(),
+                    }
+                    this.queuedLocalUpload = myQueued
+                    completion = queuedCompletion
+                }
+            } else {
+                // Upgraded Patch 0088 providers emit 'upload-dispatched' at wire-dispatch time to switch `sent`.
+                // FreeRDP and mock providers dispatch immediately.
+                if (!this.provider.defersUploadActivation) {
+                    this.activateSent(entries)
+                }
+                const upload = this.provider.uploadFiles(entries)
+                if (this.lastInitError !== undefined) {
+                    // sendInitiateFileCopy threw before anything went on the wire (RdpFileTransferProvider already
+                    // emitted 'error' and rejected completion). Leave no queue entry and swallow the rejection.
+                    this.lastInitError = undefined
+                    this.lastLocalFileOffer = null
+                    upload?.completion?.catch(() => undefined)
+                    return null
+                }
+                if (this.generationFiltered) {
+                    offer = this.createFreeRDPOffer()
+                } else {
+                    const externalOffer = typeof this.provider.getLastFileOffer === 'function' ? this.provider.getLastFileOffer() : null
+                    if (externalOffer && externalOffer !== prevExternalOffer) {
+                        offer = externalOffer
+                    } else if (this.lastLocalFileOffer) {
+                        offer = this.lastLocalFileOffer
+                    } else if (coordinator) {
+                        // Mocked provider.uploadFiles() bypassed sendInitiateFileCopy: still register on the coordinator.
+                        offer = coordinator.announceFiles(() => { })
+                    } else {
+                        offer = this.createFreeRDPOffer()
+                    }
+                }
+                completion = upload.completion
             }
             const offerId = offer.id
             let cancelled = false
@@ -1509,7 +1703,7 @@ export class FileTransfer {
             this.log(`files: offered ${count} to the remote${pasting ? ' (copied here, pasted there)' : ''}`)
             this.toast(pasting ? `Pasting ${plural(count, 'file')}…${note}` : `${plural(count, 'file')} ready: paste on the remote desktop (⌘V) to copy ${count === 1 ? 'it' : 'them'} there`, [], 0)
             const myCancel = cancelOffer
-            return upload.completion.then(
+            return completion.then(
                 () => {
                     if (!cancelled && !this.disposed) {
                         this.log('files: pasted on the remote')
@@ -1635,7 +1829,7 @@ export class FileTransfer {
             return 'none'
         }
         let key: string
-        let found: { entries: any[], leftOut: number, cut: boolean }
+        let found: { entries: any[], leftOut: number, cut: boolean, snapshot: PasteSnapshot }
         try {
             // Reading what was copied counts too: a file name on the clipboard that isn't one (a bad address) fails
             // here.
@@ -1645,7 +1839,10 @@ export class FileTransfer {
             }
             key = paths.join('\n')
             if (this.activePaste?.key === key) {
-                return this.activePaste.state
+                if (snapshotMatches(this.activePaste.snapshot)) {
+                    return this.activePaste.state
+                }
+                this.activePaste = null
             }
             if (!this.isSynchronized()) {
                 this.noteDesynchronized()
@@ -1654,7 +1851,7 @@ export class FileTransfer {
                 this.failedPasteReason = 'desynchronized'
                 return 'failed'
             }
-            found = entriesFor(paths)
+            found = collectEntries(paths)
         } catch (e: any) {
             // Taken, with nothing to paste, as when nothing can go (below): the keys would paste what the remote had.
             this.log(`files: not sent: ${e?.message ?? e}`)
@@ -1688,7 +1885,7 @@ export class FileTransfer {
             return 'failed'
         }
         const offerId = this.currentOffer.id
-        this.activePaste = { key, offerId, state: 'waiting' }
+        this.activePaste = { key, snapshot: found.snapshot, offerId, state: 'waiting' }
         done.finally(() => {
             if (this.activePaste?.offerId === offerId) {
                 this.activePaste = null
@@ -1712,6 +1909,9 @@ export class FileTransfer {
      */
     private offer (files: RemoteFile[]): void {
         this.activePaste = null
+        if (this.usesLocalCoordinator()) {
+            this.cancelQueuedLocalUpload(new Error('Upload interrupted: the remote clipboard changed'))
+        }
         if (!files.length) {
             this.offered = []
             this.toastEl?.remove()
@@ -1813,6 +2013,8 @@ export class FileTransfer {
         this.activePaste = null
         this.currentOffer?.cancel('superseded')
         this.currentOffer = null
+        this.cancelQueuedLocalUpload()
+        this.activeLocalOffer = null
         this.localCoordinator?.reset()
         this.unsubscribeCoordinator.splice(0).forEach(off => off())
         this.subscribedCoordinator = null

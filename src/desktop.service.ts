@@ -3469,9 +3469,14 @@ export class RemoteDesktopService {
             session.log.push(`paste to all desktops: clipboard not sent: ${e?.backtrace?.() ?? e?.message ?? e}`)
             return true
         }
-        // FreeRDP's generation-tagged acknowledgements are for file offers only. Text keeps
-        // the original short settling delay instead of waiting for an unrelated file event.
-        return (session.client !== 'freerdp' ? session.files?.clipboardAnswered() : undefined)
+        // FreeRDP's generation-tagged acknowledgements are for file offers only, and sending text clears any
+        // descriptors held by the helper (native/main.c). Invalidate cached file acceptance so a subsequent file
+        // paste announces fresh descriptors instead of reusing stale acceptance and pasting text.
+        if (session.client === 'freerdp') {
+            session.files?.invalidatePaste?.()
+            return new Promise<boolean>(resolve => setTimeout(() => resolve(true), 300))
+        }
+        return session.files?.clipboardAnswered()
             ?? new Promise<boolean>(resolve => setTimeout(() => resolve(true), 300))
     }
 
@@ -4500,6 +4505,8 @@ export class RemoteDesktopService {
             read: () => this.platform.readClipboard(),
             write: text => this.platform.setClipboard({ text }),
             send: text => {
+                // Sending text clears any file descriptors held by the FreeRDP helper (native/main.c).
+                session.files?.invalidatePaste()
                 // Refused: what the helper held before is withdrawn too, so that a paste there doesn't get older text.
                 if (!native.sendClipboardText(text)) {
                     native.sendClipboardText('')
@@ -4536,9 +4543,15 @@ export class RemoteDesktopService {
                 glyphCache,
                 bitmapCache,
                 clipboard: clipboardWays(session.clipboard),
-                remoteText: text => clipboard.remote(text),
+                remoteText: text => {
+                    session.files?.remoteClipboardChanged()
+                    clipboard.remote(text)
+                },
                 clipboardFiles: (type, data) => {
-                    if (type === 'l') { clipboard.remoteChanged() }
+                    if (type === 'l') {
+                        clipboard.remoteChanged()
+                        session.files?.remoteClipboardChanged()
+                    }
                     session.files?.provider.receive(type, data)
                 },
                 open: async abort => {
@@ -4665,6 +4678,7 @@ export class RemoteDesktopService {
                 () => this.clipboardWaysOf(session).toRemote, {
                     receiving: () => alive() && session.ui === ui && !session.viewOnly && this.clipboardWaysOf(session).fromRemote,
                     clear: () => { if (alive() && session.ui === ui) { session.clearClipboardToast() } },
+                    remoteChanged: () => { if (alive() && session.ui === ui) { session.files?.remoteClipboardChanged() } },
                     toast: (text, actions, hideAfter) => session.showClipboardToast(text, actions, hideAfter),
                 })
             session.pendingClipboardCopy = clipboard.pendingCopy

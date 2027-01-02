@@ -362,6 +362,7 @@ test('more requests waiting than MAX_WAITING get errors, requests for nothing co
         assert.deepEqual(c.handedOut.slice(-empty).map(a => [a.isError, a.data.length]), Array(empty).fill([false, 0]))
 
         // Waiting when the next files are offered: they were for the last ones.
+        c.provider.handleFormatListResponse(true)
         const before = c.handedOut.length
         const waiting = Array.from({ length: reading + 6 }, () => c.ask(0, MAX_RANGE))
         c.files.send(entriesFor([file]).entries, true)
@@ -854,6 +855,7 @@ test('a new offer while a pasted file\'s part is still read from disk: that read
     const opened = new Promise<void>(resolve => { release = resolve })
     try {
         c.files.send(entriesFor([file]).entries, true)
+        c.provider.handleFormatListResponse(true)
         // The disk is slow: the part isn't read until the test says so.
         nodeFs.promises.open = async (p: string, ...rest: unknown[]) => {
             if (p === file) {
@@ -891,6 +893,7 @@ test('a new offer answers what was being read for the last files with an error a
     const c = transfer(undefined, flow)
     try {
         c.files.send([new File([new Uint8Array(4 * MB)], 'a.bin')])
+        c.provider.handleFormatListResponse(true)
         readers.hang = 1
         c.provider.handleFileContentsRequest({ streamId: 3, index: 0, flags: rdp.FileContentsFlags.RANGE, position: 0, size: MB })
         await settle()

@@ -1807,3 +1807,178 @@ test('focused and broadcast file pastes stay on their desktop without stealing f
         assert.match(h.session.log.join('\n'), /the remote refused the files/)
     }
 })
+
+test('FreeRDP text broadcast invalidates cached file acceptance so recopying the same files announces fresh descriptors', { skip: process.platform === 'win32' }, async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const rdp = await loadBundledRdp()
+    const { numbers } = require('../../dist/freerdp.js')
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'trd-freerdp-text-'))
+    t.after(() => { fs.rmSync(home, { recursive: true, force: true }); copied.splice(0) })
+    const fileA = path.join(home, 'a.txt')
+    fs.writeFileSync(fileA, 'alpha')
+    const copy = (...paths: string[]) => copied.splice(0, copied.length, ...paths)
+
+    const h = pasteHarness(t, rdp, { freerdp: true })
+    copy(fileA)
+    assert.equal(h.svc.pasteClipboardFiles(h.pane), true)
+    assert.equal(h.wire.length, 1)
+    // Accept file offer F before the remote reads it.
+    h.session.files.provider.receive('a', Buffer.concat([numbers(1), Buffer.from([1])]))
+    await flushMicrotasks()
+    assert.deepEqual(h.sent, ['Ctrl+V'])
+
+    // Broadcast text (which clears file descriptors in the FreeRDP helper).
+    h.sent.length = 0
+    copy()
+    assert.equal(h.svc.pasteToAll(h.pane), 1)
+    await flushMicrotasks()
+    t.mock.timers.tick(300)
+    await flushMicrotasks()
+    assert.deepEqual(h.sent, ['clipboard', 'Ctrl+V'])
+
+    // Recopy F and paste again: must announce fresh file descriptors (generation 2), NOT reuse stale 'accepted' and paste text.
+    h.sent.length = 0
+    copy(fileA)
+    assert.equal(h.session.files.pasteClipboardFiles(), 'offered', 'text broadcast must invalidate cached FreeRDP file acceptance')
+    assert.equal(h.wire.length, 2, 'recopying F after text broadcast must send fresh file descriptors')
+    assert.deepEqual(h.sent, [])
+})
+
+test('lost IronRDP drop or picker answer marks the coordinator slot timed out on provider watchdog without stalling text', { skip: process.platform === 'win32' }, async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const rdp = await loadBundledRdp()
+    const h = pasteHarness(t, rdp)
+
+    // Drop a file without calling offerAnswered(): no FormatListResponse ever arrives.
+    const upload = h.session.files.send([new File(['dropped'], 'drop.txt')])
+    assert.ok(upload)
+    assert.equal(h.wire.length, 1)
+    assert.equal(h.session.files.isSynchronized(), true)
+
+    // Provider's 60s paste-ack watchdog fires.
+    t.mock.timers.tick(60_000)
+    await flushMicrotasks()
+    assert.equal(h.session.files.isSynchronized(), false, 'lost drop answer must mark the coordinator unsynchronized while keeping the wire slot reserved')
+
+    // A late FormatListResponse drains the reserved slot and re-synchronizes the channel.
+    h.session.files.provider.handleFormatListResponse(true)
+    await flushMicrotasks()
+    assert.equal(h.session.files.isSynchronized(), true)
+
+    // A normal unused drop whose FormatListResponse(true) DID arrive stays synchronized after 60s.
+    const unused = h.session.files.send([new File(['unused'], 'unused.txt')])
+    assert.ok(unused)
+    h.session.files.provider.handleFormatListResponse(true)
+    t.mock.timers.tick(60_000)
+    await flushMicrotasks()
+    assert.equal(h.session.files.isSynchronized(), true, 'an already-answered drop must not falsely desynchronize after 60s')
+})
+
+test('cached file acceptance is invalidated by remote clipboard text updates and by replacing a local file at the same pathname', { skip: process.platform === 'win32' }, async t => {
+    const rdp = await loadBundledRdp()
+    const { setUpClipboard } = require('../../dist/clipboard.js')
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'trd-paste-invalidation-'))
+    t.after(() => { fs.rmSync(home, { recursive: true, force: true }); copied.splice(0) })
+    const doc = path.join(home, 'doc.txt')
+    fs.writeFileSync(doc, 'v1')
+    copied.splice(0, copied.length, doc)
+
+    // Part A: Replacing a local file at the same pathname (content/size/mtime or atomic rename) must trigger a fresh offer.
+    {
+        const h = pasteHarness(t, rdp)
+        assert.equal(h.svc.pasteClipboardFiles(h.pane), true)
+        await h.answer(true)
+        assert.equal(h.wire.length, 1)
+        assert.deepEqual(h.sent, ['Ctrl+V'])
+
+        // Overwrite the file at the same pathname with different content and bumped mtime.
+        fs.writeFileSync(doc, 'version-two-updated')
+        const bumped = new Date(Date.now() + 5000)
+        fs.utimesSync(doc, bumped, bumped)
+
+        assert.equal(h.session.files.pasteClipboardFiles(), 'offered', 'replacing a file at the same pathname must re-announce')
+        assert.equal(h.wire.length, 2)
+        await h.answer(true)
+
+        // Atomic rename replacement with same byte size (different inode).
+        const replacement = path.join(home, 'doc.tmp')
+        fs.writeFileSync(replacement, 'VERSION-TWO-UPDATED')
+        fs.renameSync(replacement, doc)
+        assert.equal(h.session.files.pasteClipboardFiles(), 'offered', 'atomic rename replacement at same pathname must re-announce')
+        assert.equal(h.wire.length, 3)
+    }
+
+    // Part B: Remote clipboard text copy on an unfocused recipient invalidates cached file acceptance (both recovery callback and shared coordinator).
+    {
+        const h = pasteHarness(t, rdp)
+        let onRemoteUpdate = () => { }
+        const ui = {
+            enableFileTransfer (provider: any) {
+                provider.onUploadStarted = () => { }
+                provider.onUploadFinished = () => { }
+            },
+            setEnableClipboard () { },
+            async setClipboardPaused () { },
+            onClipboardRemoteUpdateCallback (cb: () => void) { onRemoteUpdate = cb },
+            hasRemoteClipboardData: () => true,
+        }
+        setUpClipboard(ui, h.session.files.provider, 'both', () => true, {
+            receiving: () => true,
+            toast () { },
+            clear () { },
+            remoteChanged: () => h.session.files.remoteClipboardChanged?.(),
+        } as any)
+
+        assert.equal(h.svc.pasteToAll(h.pane), 1)
+        await h.answer(true)
+        assert.equal(h.wire.length, 1)
+        assert.deepEqual(h.sent, ['Ctrl+V'])
+
+        // Remote app copies text while this recipient is unfocused.
+        onRemoteUpdate()
+
+        // Broadcasting the same local files again must re-announce fresh instead of reusing stale 'accepted'.
+        h.sent.length = 0
+        assert.equal(h.session.files.pasteClipboardFiles(), 'offered', 'remote text copy must invalidate cached file acceptance')
+        assert.equal(h.wire.length, 2)
+    }
+
+    // Part C: Unfocused split recipient using shared coordinator's onRemoteClipboardChanged hook.
+    {
+        const remoteListeners = new Set<() => void>()
+        let seq = 0
+        const outstanding: any[] = []
+        const sharedCoordinator: any = {
+            isSynchronized: () => true,
+            onSynchronized: () => () => { },
+            onAnnouncement: () => () => { },
+            onRemoteClipboardChanged: (fn: () => void) => { remoteListeners.add(fn); return () => remoteListeners.delete(fn) },
+            takeLastManualClipboardOffer: () => null,
+            announceFiles (send: () => void, owner?: unknown) {
+                let resolve!: (o: string) => void
+                const answered = new Promise<string>(r => { resolve = r })
+                const entry = { id: ++seq, kind: 'files', owner, answered, resolve, settled: false }
+                outstanding.push(entry)
+                send()
+                return { id: entry.id, kind: 'files', answered, markTimedOut () { }, cancelIfUnsent () { } }
+            },
+            handleFormatListResponse (ok: boolean) {
+                const answered = outstanding.shift()
+                if (!answered) return null
+                answered.settled = true
+                answered.resolve(ok ? 'accepted' : 'refused')
+                return { id: answered.id, kind: answered.kind, owner: answered.owner, alreadySettled: false }
+            },
+        }
+        const h = pasteHarness(t, rdp, { coordinator: sharedCoordinator })
+        assert.equal(h.svc.pasteToAll(h.pane), 1)
+        await h.answer(true)
+        assert.equal(h.wire.length, 1)
+        assert.deepEqual(h.sent, ['Ctrl+V'])
+
+        // Remote text copy arrives on this unfocused split recipient through coordinator notification.
+        remoteListeners.forEach(fn => fn())
+        assert.equal(h.session.files.pasteClipboardFiles(), 'offered', 'coordinator remote clipboard notification must invalidate cached acceptance')
+        assert.equal(h.wire.length, 2)
+    }
+})

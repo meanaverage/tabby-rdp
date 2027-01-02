@@ -6,7 +6,7 @@
 import { before, test } from 'node:test'
 import assert from 'node:assert/strict'
 import Module, { createRequire } from 'node:module'
-import { mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs'
+import { mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -45,7 +45,7 @@ class FakeElement {
     abort () { }
 }
 
-const { FileTransfer } = require('../../dist/fileTransfer.js')
+const { FileTransfer, entriesFor } = require('../../dist/fileTransfer.js')
 let rdp: any
 
 before(async () => {
@@ -349,4 +349,78 @@ test('expired file reads discard adapter bookkeeping without replying to a reuse
         assert.equal(c.files.reading.length, 0)
         assert.equal(c.files.served.size, 0)
     } finally { c.files.dispose() }
+})
+
+test('queueing a replacement file offer before the earlier answer never serves the replacement bytes under the earlier filename', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const c = transfer(BOTH)
+    const advertised: string[][] = []
+    const origSend = c.provider.sendInitiateFileCopy.bind(c.provider)
+    c.provider.sendInitiateFileCopy = (files: any[]) => {
+        advertised.push(files.map((f: any) => f.name))
+        return origSend(files)
+    }
+    try {
+        // Offer A goes onto the wire; before A is answered, replacement B is queued behind A.
+        c.files.send([new File(['AAA-first'], 'A.txt')])
+        c.files.send([new File(['BBBBBB-second-file'], 'B.txt')])
+        assert.deepEqual(advertised, [['A.txt']], 'only A.txt has been sent to the session on the wire')
+
+        // Remote reads index 0 for A while B is still queued: must receive A's size and bytes, never B's.
+        const servedA = await c.paste(9)
+        assert.deepEqual(
+            servedA.map(s => [s.isError, s.text]),
+            [[false, '\x09\0\0\0\0\0\0\0'], [false, 'AAA-first']],
+            'index 0 must return A.txt bytes while B.txt is still queued',
+        )
+
+        // Once A is answered, B flushes onto the wire and index 0 now serves B's bytes.
+        c.provider.handleFormatListResponse(true)
+        assert.deepEqual(advertised, [['A.txt'], ['B.txt']])
+        const servedB = await c.paste(18)
+        assert.deepEqual(
+            servedB.map(s => [s.isError, s.text]),
+            [[false, '\x12\0\0\0\0\0\0\0'], [false, 'BBBBBB-second-file']],
+        )
+        c.provider.handleFormatListResponse(true)
+
+        // Same invariant for DiskFile entries read via FileTransfer.fetch().
+        const dir = realpathSync(mkdtempSync(join(tmpdir(), 'trd-queued-disk-')))
+        t.after(() => rmSync(dir, { recursive: true, force: true }))
+        const diskA = join(dir, 'diskA.txt')
+        const diskB = join(dir, 'diskB.txt')
+        writeFileSync(diskA, 'DISK-AAA')
+        writeFileSync(diskB, 'DISK-BBBBBB-LONG')
+        const submitWaiters: (() => void)[] = []
+        const origSubmit = c.files.submit.bind(c.files)
+        c.files.submit = (streamId: number, isError: boolean, data: Uint8Array) => {
+            origSubmit(streamId, isError, data)
+            for (const notify of submitWaiters.splice(0)) { notify() }
+        }
+        const waitForHandedOut = async (target: number) => {
+            while (c.handedOut.length < target) {
+                await new Promise<void>(resolve => submitWaiters.push(resolve))
+            }
+        }
+        c.files.send(entriesFor([diskA]).entries, true)
+        c.files.send(entriesFor([diskB]).entries, true)
+        const beforeDiskA = c.handedOut.length
+        c.paste(8)
+        await waitForHandedOut(beforeDiskA + 2)
+        assert.deepEqual(
+            c.handedOut.slice(beforeDiskA).map(s => [s.isError, s.text]),
+            [[false, '\x08\0\0\0\0\0\0\0'], [false, 'DISK-AAA']],
+            'DiskFile index 0 must return diskA bytes while diskB is queued',
+        )
+        c.provider.handleFormatListResponse(true)
+        const beforeDiskB = c.handedOut.length
+        c.paste(16)
+        await waitForHandedOut(beforeDiskB + 2)
+        assert.deepEqual(
+            c.handedOut.slice(beforeDiskB).map(s => [s.isError, s.text]),
+            [[false, '\x10\0\0\0\0\0\0\0'], [false, 'DISK-BBBBBB-LONG']],
+        )
+    } finally {
+        c.files.dispose()
+    }
 })
